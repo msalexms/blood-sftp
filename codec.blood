@@ -36,6 +36,18 @@ priv const ATTR_PERMISSIONS: u32 = 4
 priv const ATTR_ACMODTIME: u32 = 8
 priv const ATTR_EXTENDED: u32 = 2147483648
 
+/// Longest file handle the protocol allows.
+priv const MAX_HANDLE: u64 = 256
+
+/// What a status code of the protocol means, for servers that don't say.
+pub fn status_name(code: u32) -> str {
+    let names = [
+        "OK", "end of file", "no such file", "permission denied", "failure", "bad message",
+        "no connection", "connection lost", "operation not supported",
+    ]
+    if code < 9 { names[code.to_u64()].clone() } else { "status $code" }
+}
+
 /// Largest packet accepted from a server.
 pub const MAX_PACKET: u64 = 1048576
 

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.5.0
+
+Read against draft-ietf-secsh-filexfer-02:
+
+- Handles are closed also when a read, a write or a listing fails half way, and when the server
+  refuses a piece of an upload.
+- A server that doesn't speak version 3 is refused instead of misread.
+- File names with a `/` in them, which could lead a copy or a delete out of its folder, are
+  refused. So are handles over 256 bytes and more data than was asked for.
+- A status without a message says what its code means; `status_name` gives that text.
+- `remove_tree` on a link removes the link, not what it points to.
+- `Upload.stored` no longer counts a piece the server refused.
+
 ## 0.4.0
 
 - `Client.begin`, `Client.finish_connect` and `Process.abort` connect without blocking the caller.

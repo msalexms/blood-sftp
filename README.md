@@ -12,7 +12,7 @@ In your `package.blood` (replace `OWNER` with the account that hosts the reposit
 
 ```blood
 deps: [
-    Dep { name: "sftp", source: .Git { url: "https://github.com/OWNER/blood-sftp", tag: "v0.4.0" }, allow_ffi: true }
+    Dep { name: "sftp", source: .Git { url: "https://github.com/OWNER/blood-sftp", tag: "v0.5.0" }, allow_ffi: true }
 ]
 ```
 
@@ -60,6 +60,15 @@ fn list_home() needs { sftp.WinPipeSys, std.sys.Env, std.sys.Stdio } fails { sft
 | Folders | `list_dir`, `make_dir`, `remove_dir`, `remove_tree`, `tree_size` |
 | Paths | `join`, `parent`, `is_safe_name`, `unique_name` |
 | Transport | `Process.ssh`, `Process.spawn`, `Stream.Process`, or your own `Stream` layer |
+
+## Standards
+
+SFTP version 3, [draft-ietf-secsh-filexfer-02](https://datatracker.ietf.org/doc/html/draft-ietf-secsh-filexfer-02),
+the version OpenSSH speaks. `protocol_tests.blood` checks what the client does with servers that
+break it. SSH itself (RFC 4251 to 4254) is OpenSSH's job.
+
+Not covered: `FSTAT`, `SETSTAT`, `FSETSTAT`, `READLINK`, `SYMLINK` and `EXTENDED`. Extensions the
+server announces are ignored, as the draft asks.
 
 ## Limits
 

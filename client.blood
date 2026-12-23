@@ -51,6 +51,17 @@ pub fn Client.finish_connect(mut c: Client) needs { Stream } fails { SftpError }
     if reply.len() < 5 || reply[0] != FXP_VERSION {
         fail SftpError.Protocol { message: "server did not send its version" }
     }
+    let at: u64 = 1
+    let version = get_u32(reply, mut at)?
+    if version != 3 {
+        // Later versions lay packets out differently, and earlier ones lack requests used here.
+        fail SftpError.Protocol { message: "the server speaks SFTP version $version, not 3" }
+    }
+    // The rest is name and data pairs of extensions, all of them optional to know.
+    while at < reply.len() {
+        get_bytes(reply, mut at)?
+        get_bytes(reply, mut at)?
+    }
 }
 
 /// The next packet without its length prefix: type byte, then payload.
@@ -158,8 +169,9 @@ priv fn status_of(reply: [u8]) -> Option<(u32, str)> fails { SftpError } {
     }
     let at: u64 = 5
     let code = get_u32(reply, mut at)?
-    let message = get_string(reply, mut at)?
-    .Some((code, message))
+    // Some servers leave out the message, or send it empty.
+    let message: str = if at < reply.len() { get_string(reply, mut at)? } else { "" }
+    .Some((code, if message.is_empty() { status_name(code) } else { message }))
 }
 
 priv fn expect(reply: [u8], kind: u8) fails { SftpError } {
@@ -197,8 +209,9 @@ pub fn Client.realpath(mut c: Client, path: str) -> str needs { Stream } fails {
     let reply = c.request(FXP_REALPATH, path_field(path).view_of())?
     expect(reply, FXP_NAME)?
     let at: u64 = 5
-    if get_u32(reply, mut at)? == 0 {
-        fail SftpError.Protocol { message: "empty name list" }
+    let count = get_u32(reply, mut at)?
+    if count != 1 {
+        fail SftpError.Protocol { message: "$count names for one path" }
     }
     get_string(reply, mut at)?
 }
@@ -244,7 +257,11 @@ priv fn Client.open_handle(mut c: Client, kind: u8, fields: [u8]) -> Vec<u8> nee
     let reply = c.request(kind, fields)?
     expect(reply, FXP_HANDLE)?
     let at: u64 = 5
-    get_bytes(reply, mut at)?
+    let handle = get_bytes(reply, mut at)?
+    if handle.len() > MAX_HANDLE {
+        fail SftpError.Protocol { message: "handle of ${handle.len()} bytes" }
+    }
+    handle
 }
 
 priv fn Client.close_handle(mut c: Client, handle: [u8]) needs { Stream } fails { SftpError } {
@@ -253,9 +270,20 @@ priv fn Client.close_handle(mut c: Client, handle: [u8]) needs { Stream } fails 
     expect_ok(c.request(FXP_CLOSE, b.view_of())?)?
 }
 
+/// Closes a handle after something else failed, which is the error worth reporting.
+priv fn Client.abandon(mut c: Client, handle: [u8]) needs { Stream } {
+    try { c.close_handle(handle)? } catch { _ => {} }
+}
+
 /// Entries of a folder, without `.` and `..`, in the server's order.
 pub fn Client.list_dir(mut c: Client, path: str) -> Vec<Entry> needs { Stream } fails { SftpError } {
     let handle = c.open_handle(FXP_OPENDIR, path_field(path).view_of())?
+    let out = try { c.read_entries(handle, path)? } catch { e => { c.abandon(handle); fail e } }
+    c.close_handle(handle)?
+    out
+}
+
+priv fn Client.read_entries(mut c: Client, handle: [u8], path: str) -> Vec<Entry> needs { Stream } fails { SftpError } {
     let out = Vec.new<Entry>()
     let ask = std.bytes.Bytes.new()
     put_string(mut ask, handle)
@@ -270,16 +298,23 @@ pub fn Client.list_dir(mut c: Client, path: str) -> Vec<Entry> needs { Stream } 
         expect(reply, FXP_NAME)?
         let at: u64 = 5
         let count = get_u32(reply, mut at)?
+        if count == 0 {
+            // Not allowed, and asking again could go on forever.
+            break
+        }
         for _ in 0..count {
             let name = get_string(reply, mut at)?
             get_bytes(reply, mut at)?
             let attrs = get_attrs(reply, mut at)?
+            if name.is_empty() || name.contains("/") || name.contains("\0") {
+                // Names have no path in them. One with `../` could lead a copy or a delete away.
+                fail SftpError.Protocol { message: "bad file name from the server" }
+            }
             if name != "." && name != ".." {
                 out.push(Entry { path: join(path, name), name: move name, attrs: move attrs })
             }
         }
     }
-    c.close_handle(handle)?
     out
 }
 
@@ -289,6 +324,12 @@ pub fn Client.read_file(mut c: Client, path: str, max: u64) -> Vec<u8> needs { S
     open.push_u32_be(FXF_READ)
     open.push_u32_be(0)
     let handle = c.open_handle(FXP_OPEN, open.view_of())?
+    let out = try { c.read_all(handle, max)? } catch { e => { c.abandon(handle); fail e } }
+    c.close_handle(handle)?
+    out
+}
+
+priv fn Client.read_all(mut c: Client, handle: [u8], max: u64) -> Vec<u8> needs { Stream } fails { SftpError } {
     let out = std.bytes.Bytes.new()
     loop {
         let ask = std.bytes.Bytes.new()
@@ -305,16 +346,14 @@ pub fn Client.read_file(mut c: Client, path: str, max: u64) -> Vec<u8> needs { S
         expect(reply, FXP_DATA)?
         let at: u64 = 5
         let data = get_bytes(reply, mut at)?
-        if data.len() == 0 {
-            fail SftpError.Protocol { message: "empty data packet" }
+        if data.len() == 0 || data.len() > CHUNK {
+            fail SftpError.Protocol { message: "bad data packet" }
         }
         if out.len() + data.len() > max {
-            c.close_handle(handle)?
             fail SftpError.Protocol { message: "file larger than $max bytes" }
         }
         out.push_bytes(data)
     }
-    c.close_handle(handle)?
     out.view_of().to_vec()
 }
 
@@ -324,6 +363,11 @@ pub fn Client.write_file(mut c: Client, path: str, data: [u8]) needs { Stream } 
     open.push_u32_be(FXF_WRITE | FXF_CREAT | FXF_TRUNC)
     open.push_u32_be(0)
     let handle = c.open_handle(FXP_OPEN, open.view_of())?
+    try { c.write_all(handle, data)? } catch { e => { c.abandon(handle); fail e } }
+    c.close_handle(handle)?
+}
+
+priv fn Client.write_all(mut c: Client, handle: [u8], data: [u8]) needs { Stream } fails { SftpError } {
     let offset: u64 = 0
     while offset < data.len() {
         let end = std.num.min(offset + CHUNK, data.len())
@@ -334,7 +378,6 @@ pub fn Client.write_file(mut c: Client, path: str, data: [u8]) needs { Stream } 
         expect_ok(c.request(FXP_WRITE, ask.view_of())?)?
         offset = end
     }
-    c.close_handle(handle)?
 }
 
 // Transfers in steps. In this file because they use the client's private requests.
@@ -495,18 +538,34 @@ pub fn Upload.poll(mut u: Upload, mut c: Client) needs { Stream } fails { SftpEr
     while !u.waiting.is_empty() {
         let .Some(reply) = c.try_reply(u.waiting[0])? else { break }
         take(mut u.waiting, 0)?
-        u.stored += take(mut u.sizes, 0)?
+        let size = take(mut u.sizes, 0)?
         expect_ok(reply)?
+        u.stored += size
     }
 }
 
-/// Closes the remote file, waiting for the confirmations still on their way. To cancel, call
-/// this and then remove the file.
+/// Closes the remote file, waiting for the confirmations still on their way. It is closed also
+/// when the server refused a piece, and then this fails. To cancel, call this and then remove
+/// the file.
 pub fn Upload.finish(mut u: Upload, mut c: Client) needs { Stream } fails { SftpError } {
+    let refused: Option<Vec<u8>> = .None
     while !u.waiting.is_empty() {
         let id = take(mut u.waiting, 0)?
-        u.stored += take(mut u.sizes, 0)?
-        expect_ok(c.wait_reply(id)?)?
+        let size = take(mut u.sizes, 0)?
+        let reply = c.wait_reply(id)?
+        let stored: bool = match status_of(reply)? {
+            .Some(status) => status.0 == FX_OK,
+            .None => false,
+        }
+        if stored {
+            u.stored += size
+        } else if refused.is_none() {
+            refused = .Some(move reply)
+        }
+    }
+    if refused is .Some(reply) {
+        c.abandon(u.handle)
+        expect_ok(reply)?
     }
     c.close_handle(u.handle)?
 }

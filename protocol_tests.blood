@@ -1,0 +1,203 @@
+/// What the client does with servers that bend or break draft-ietf-secsh-filexfer-02.
+namespace sftp
+
+priv service Wire {
+    /// How many requests of this type the client has sent.
+    fn sent(kind: u8) -> u64
+}
+
+/// Answers the n-th packet it gets with the n-th of `replies`, then hangs up.
+priv layer Stream.Script(replies: Vec<Vec<u8>>): Stream, Wire {
+    let asked: std.cell.Cell<u64> = std.cell.Cell.new<u64>(0u64)
+    let given: std.cell.Cell<u64> = std.cell.Cell.new<u64>(0u64)
+    let closes: std.cell.Cell<u64> = std.cell.Cell.new<u64>(0u64)
+    let removes: std.cell.Cell<u64> = std.cell.Cell.new<u64>(0u64)
+
+    fn write_all(bytes: [u8]) fails { SftpError } {
+        asked.set(asked.get() + 1u64)
+        if bytes[4] == FXP_CLOSE {
+            closes.set(closes.get() + 1u64)
+        }
+        if bytes[4] == FXP_REMOVE {
+            removes.set(removes.get() + 1u64)
+        }
+    }
+    fn read_some(mut into: std.bytes.Bytes) -> u64 fails { SftpError } {
+        let i = given.get()
+        if i >= asked.get() || i >= replies.len() {
+            return 0
+        }
+        given.set(i + 1u64)
+        into.push_bytes(replies[i])
+        replies[i].len()
+    }
+    fn ready() -> bool fails { SftpError } { given.get() < asked.get() && given.get() < replies.len() }
+    fn sent(kind: u8) -> u64 { if kind == FXP_CLOSE { closes.get() } else { removes.get() } }
+}
+
+/// A reply packet: type, the id when it isn't the version, and `rest`.
+priv fn packet(kind: u8, id: u32, rest: std.bytes.Bytes) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    if kind != FXP_VERSION {
+        body.push_u32_be(id)
+    }
+    body.push_bytes(rest.view_of())
+    frame(kind, body.view_of()).view_of().to_vec()
+}
+
+priv fn number(n: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(n)
+    b
+}
+
+priv fn version(n: u32) -> Vec<u8> { packet(FXP_VERSION, 0, number(n)) }
+
+/// A status without a message, as protocol versions before 3 send it.
+priv fn status(id: u32, code: u32) -> Vec<u8> { packet(FXP_STATUS, id, number(code)) }
+
+priv fn text(kind: u8, id: u32, value: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    put_string(mut b, std.bytes.of_str(value))
+    packet(kind, id, b)
+}
+
+/// A name list whose entries have no attributes.
+priv fn names(id: u32, list: [str]) -> Vec<u8> {
+    let b = number(list.len().to_u32())
+    for name in list {
+        put_string(mut b, std.bytes.of_str(name))
+        put_string(mut b, std.bytes.of_str("long $name"))
+        b.push_u32_be(0)
+    }
+    packet(FXP_NAME, id, b)
+}
+
+priv fn describe(e: SftpError) -> str {
+    match e {
+        .Status { code, message } => "status $code: $message",
+        .Protocol { message } => "protocol: $message",
+        .Transport { message } => "transport: $message",
+    }
+}
+
+test "only version 3 is accepted, and unknown extensions are ignored" {
+    for n in [1u32, 2, 4, 6] {
+        provide { Stream.Script([version(n)]) } {
+            let said: str = try { Client.connect()?; "" } catch { e => describe(e) }
+            assert said == "protocol: the server speaks SFTP version $n, not 3"
+        }
+    }
+    let extended = number(3)
+    put_string(mut extended, std.bytes.of_str("limits@openssh.com"))
+    put_string(mut extended, std.bytes.of_str("1"))
+    provide { Stream.Script([packet(FXP_VERSION, 0, extended)]) } { let _ = Client.connect()? }
+    let cut = number(3)
+    cut.push_u32_be(50)
+    provide { Stream.Script([packet(FXP_VERSION, 0, cut)]) } {
+        assert try { Client.connect()?; false } catch { _ => true }
+    }
+}
+
+test "a status without a message gets the name of its code" {
+    provide { Stream.Script([version(3), status(1, 3)]) } {
+        let c = Client.connect()?
+        let said: str = try { c.remove_file("/x")?; "" } catch { e => describe(e) }
+        assert said == "status 3: permission denied"
+    }
+    assert status_name(8) == "operation not supported"
+    assert status_name(40) == "status 40"
+}
+
+test "the handle is closed when something fails half way" {
+    let long = std.bytes.Bytes.new()
+    put_string(mut long, std.bytes.of_str("h"))
+    provide { Stream.Script([version(3), packet(FXP_HANDLE, 1, long), status(2, 4), status(3, 0)]) } {
+        let c = Client.connect()?
+        let said: str = try { c.list_dir("/")?; "" } catch { e => describe(e) }
+        assert said == "status 4: failure"
+        assert Wire.sent(FXP_CLOSE) == 1
+    }
+    provide { Stream.Script([version(3), text(FXP_HANDLE, 1, "h"), status(2, 3), status(3, 0)]) } {
+        let c = Client.connect()?
+        let said: str = try { c.read_file("/x", 100)?; "" } catch { e => describe(e) }
+        assert said == "status 3: permission denied"
+        assert Wire.sent(FXP_CLOSE) == 1
+    }
+    provide { Stream.Script([version(3), text(FXP_HANDLE, 1, "h"), status(2, 4), status(3, 0)]) } {
+        let c = Client.connect()?
+        let said: str = try { c.write_file("/x", std.bytes.of_str("abc"))?; "" } catch { e => describe(e) }
+        assert said == "status 4: failure"
+        assert Wire.sent(FXP_CLOSE) == 1
+    }
+}
+
+test "an upload the server refuses is closed, reported and not counted" {
+    provide { Stream.Script([version(3), text(FXP_HANDLE, 1, "h"), status(2, 0), status(3, 4), status(4, 0)]) } {
+        let c = Client.connect()?
+        let up = c.upload("/x")?
+        up.send(mut c, std.bytes.of_str("abc"))?
+        up.send(mut c, std.bytes.of_str("defg"))?
+        let said: str = try { up.finish(mut c)?; "" } catch { e => describe(e) }
+        assert said == "status 4: failure"
+        assert up.stored() == 3
+        assert Wire.sent(FXP_CLOSE) == 1
+    }
+}
+
+test "a handle longer than 256 bytes is refused" {
+    let handle: str = ""
+    for _ in 0..257u64 {
+        handle.push("h")
+    }
+    provide { Stream.Script([version(3), text(FXP_HANDLE, 1, handle)]) } {
+        let c = Client.connect()?
+        assert try { c.list_dir("/")?; false } catch { SftpError.Protocol { .. } => true, _ => false }
+    }
+}
+
+test "more data than was asked for is refused" {
+    let big = std.bytes.Bytes.new()
+    big.resize(40000, 'x')
+    let data = std.bytes.Bytes.new()
+    put_string(mut data, big.view_of())
+    provide { Stream.Script([version(3), text(FXP_HANDLE, 1, "h"), packet(FXP_DATA, 2, data), status(3, 0)]) } {
+        let c = Client.connect()?
+        assert try { c.read_file("/x", 1000000)?; false } catch { SftpError.Protocol { .. } => true, _ => false }
+    }
+}
+
+test "names with a path in them never reach the caller" {
+    for bad in ["../etc", "/abs", "a/b", ""] {
+        provide { Stream.Script([version(3), text(FXP_HANDLE, 1, "h"), names(2, ["ok", bad.clone()]), status(3, 0)]) } {
+            let c = Client.connect()?
+            let said: str = try { c.list_dir("/home")?; "" } catch { e => describe(e) }
+            assert said == "protocol: bad file name from the server"
+        }
+    }
+    provide { Stream.Script([version(3), text(FXP_HANDLE, 1, "h"), names(2, [".", "..", "a\\b"]), names(3, []), status(4, 0)]) } {
+        let c = Client.connect()?
+        let list = c.list_dir("/home")?
+        assert list.len() == 1 && list[0].path == "/home/a\\b"
+    }
+}
+
+test "realpath wants exactly one name" {
+    provide { Stream.Script([version(3), names(1, ["/home/me"]), names(2, ["/a", "/b"]), names(3, [])]) } {
+        let c = Client.connect()?
+        assert c.realpath(".")? == "/home/me"
+        for _ in 0..2u64 {
+            assert try { c.realpath(".")?; false } catch { SftpError.Protocol { .. } => true, _ => false }
+        }
+    }
+}
+
+test "removing a link leaves what it points to" {
+    let link = number(4)
+    link.push_u32_be(0xA1FF)
+    provide { Stream.Script([version(3), packet(FXP_ATTRS, 1, link), status(2, 0)]) } {
+        let c = Client.connect()?
+        c.remove_tree("/home/link")?
+        assert Wire.sent(FXP_REMOVE) == 1
+    }
+}

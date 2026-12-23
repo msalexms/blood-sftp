@@ -1,8 +1,12 @@
 /// Whole-folder operations. None recurses, and symbolic links are never followed.
 namespace sftp
 
-/// Deletes a folder with everything inside it.
+/// Deletes a folder with everything inside it. When `path` is a link, only the link goes.
 pub fn Client.remove_tree(mut c: Client, path: str) needs { Stream } fails { SftpError } {
+    if c.lstat(path)?.is_symlink() {
+        c.remove_file(path)?
+        return
+    }
     // Folders in discovery order: removing them in reverse removes children first.
     let folders: Vec<str> = [path.clone()]
     let next: u64 = 0
