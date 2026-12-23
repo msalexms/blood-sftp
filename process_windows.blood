@@ -154,13 +154,29 @@ pub fn Process.close(p: Process) needs { WinPipeSys } {
 /// Runs OpenSSH's `sftp` subsystem on `destination` (`user@host` or a `~/.ssh/config` alias).
 /// Authentication must not need typing: use a key or `ssh-agent`.
 pub fn Process.ssh(destination: str, port: u16) -> Process needs { WinPipeSys, std.sys.Env } fails { SftpError } {
+    Process.ssh_with(["-p", "$port"], destination)?
+}
+
+/// Like `ssh`, with your own `ssh` options (`-p`, `-i`, `-J`...). A server that stops answering
+/// ends the connection instead of blocking the caller for good.
+pub fn Process.ssh_with(options: [str], destination: str) -> Process needs { WinPipeSys, std.sys.Env } fails { SftpError } {
     if destination.starts_with("-") {
         fail SftpError.Transport { message: "destination cannot start with '-'" }
     }
     let root = std.sys.Env.var("SystemRoot") ?? "C:\\Windows"
-    Process.spawn("$root\\System32\\OpenSSH\\ssh.exe", [
-        "-o", "BatchMode=yes", "-p", "$port", "-s", "--", destination.clone(), "sftp",
-    ])?
+    let args: Vec<str> = [
+        "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
+        "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2",
+    ]
+    for option in options {
+        args.push(option.clone())
+    }
+    for last in ["-s", "--"] {
+        args.push(last.clone())
+    }
+    args.push(destination.clone())
+    args.push("sftp")
+    Process.spawn("$root\\System32\\OpenSSH\\ssh.exe", args.view_of())?
 }
 
 /// The SFTP stream of a running child.
