@@ -16,6 +16,12 @@ deps: [
 ]
 ```
 
+Your own package also has to declare that it uses FFI, or `provide` of the transport is refused:
+
+```blood
+ffi: Ffi {}
+```
+
 Then run `blood pkg lock`.
 
 ## Use
