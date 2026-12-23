@@ -1,0 +1,191 @@
+/// Windows transport: a child process whose stdin and stdout are the SFTP stream.
+namespace sftp
+
+pub extern service WinPipeSys {
+    priv fn create_pipe(mut read_pipe: u64, mut write_pipe: u64, attrs: Option<WinPtr>, size: u32) -> i32 = "CreatePipe";
+    priv fn set_handle_information(handle: u64, mask: u32, flags: u32) -> i32 = "SetHandleInformation";
+    priv fn create_process_w(
+        @ptr app_name: Option<[u16]>,
+        @ptr mut cmd_line: [u16],
+        proc_attrs: Option<WinPtr>,
+        thread_attrs: Option<WinPtr>,
+        inherit_handles: i32,
+        creation_flags: u32,
+        @ptr env_block: Option<[u16]>,
+        @ptr cur_dir: Option<[u16]>,
+        @ptr startup_info: [u64],
+        mut proc_info: WinProcessInfo,
+    ) -> i32 = "CreateProcessW";
+    priv fn read_file(
+        handle: Option<WinPtr>,
+        @ptr mut buf: [u8],
+        to_read: u32,
+        mut bytes_read: Option<WinU32Out>,
+        overlapped: Option<WinPtr>,
+    ) -> i32 = "ReadFile";
+    priv fn write_file(
+        handle: Option<WinPtr>,
+        @ptr buf: [u8],
+        to_write: u32,
+        mut bytes_written: Option<WinU32Out>,
+        @ptr mut overlapped: Option<[u64]>,
+    ) -> i32 = "WriteFile";
+    priv fn peek_named_pipe(
+        h_pipe: u64,
+        buf: Option<WinPtr>,
+        buf_size: u32,
+        bytes_read: Option<WinPtr>,
+        mut total_avail: u32,
+        bytes_left: Option<WinPtr>,
+    ) -> i32 = "PeekNamedPipe";
+    priv fn close_handle(handle: u64) -> i32 = "CloseHandle";
+    priv fn terminate_process(h_process: Option<WinPtr>, exit_code: u32) -> i32 = "TerminateProcess";
+    priv fn wait_for_single_object(handle: u64, timeout_ms: u32) -> u32 = "WaitForSingleObject";
+    priv fn get_last_error() -> u32 = "GetLastError";
+}
+
+@derive(Copy)
+@repr(transparent)
+priv struct WinPtr {
+    priv addr: u64
+}
+
+@repr(C)
+priv struct WinU32Out {
+    value: u32
+}
+
+@repr(C)
+priv struct WinProcessInfo {
+    h_process: u64
+    h_thread: u64
+    process_id: u32
+    thread_id: u32
+}
+
+/// Handles of a running child. Copyable; call `close` once when done.
+@derive(Copy)
+pub struct Process {
+    priv handle: u64
+    priv stdin: u64
+    priv stdout: u64
+    priv stderr: u64
+}
+
+priv fn ptr(addr: u64) -> Option<WinPtr> { .Some(WinPtr { addr }) }
+
+/// Starts `program` (a full path, so the current folder is never searched) with `args`.
+pub fn Process.spawn(program: str, args: [str]) -> Process needs { WinPipeSys } fails { SftpError } {
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a.clone())
+    }
+    let line = std.sys.utf8_to_utf16_nul(std.sys.win_command_line_for(cmd))
+    let app = std.sys.utf8_to_utf16_nul(program)
+
+    let in_read: u64 = 0
+    let in_write: u64 = 0
+    let out_read: u64 = 0
+    let out_write: u64 = 0
+    let err_read: u64 = 0
+    let err_write: u64 = 0
+    if WinPipeSys.create_pipe(mut in_read, mut in_write, .None, 262144) == 0
+        || WinPipeSys.create_pipe(mut out_read, mut out_write, .None, 262144) == 0
+        || WinPipeSys.create_pipe(mut err_read, mut err_write, .None, 65536) == 0 {
+        fail SftpError.Transport { message: "CreatePipe failed: ${WinPipeSys.get_last_error()}" }
+    }
+    // Only the child's ends are inheritable.
+    WinPipeSys.set_handle_information(in_read, 1, 1)
+    WinPipeSys.set_handle_information(out_write, 1, 1)
+    WinPipeSys.set_handle_information(err_write, 1, 1)
+
+    // STARTUPINFOW (104 bytes): cb, then dwFlags = STARTF_USESTDHANDLES and the three handles.
+    let startup: [u64; 13] = [0u64; 13]
+    startup[0] = 104
+    startup[7] = 0x100u64 << 32
+    startup[10] = in_read
+    startup[11] = out_write
+    startup[12] = err_write
+    let info = WinProcessInfo { h_process: 0, h_thread: 0, process_id: 0, thread_id: 0 }
+    // CREATE_NO_WINDOW keeps a console from flashing under a GUI app.
+    let ok = WinPipeSys.create_process_w(
+        .Some(app.view_of()), mut line, .None, .None, 1, 0x08000000, .None, .None, startup, mut info,
+    )
+    let code = if ok == 0 { WinPipeSys.get_last_error() } else { 0u32 }
+    WinPipeSys.close_handle(in_read)
+    WinPipeSys.close_handle(out_write)
+    WinPipeSys.close_handle(err_write)
+    if ok == 0 {
+        WinPipeSys.close_handle(in_write)
+        WinPipeSys.close_handle(out_read)
+        WinPipeSys.close_handle(err_read)
+        fail SftpError.Transport { message: "cannot start $program: error $code" }
+    }
+    WinPipeSys.close_handle(info.h_thread)
+    Process { handle: info.h_process, stdin: in_write, stdout: out_read, stderr: err_read }
+}
+
+/// What the child has written to stderr so far (why `ssh` failed, for instance).
+pub fn Process.diagnostics(p: Process) -> str needs { WinPipeSys } {
+    let available: u32 = 0
+    if WinPipeSys.peek_named_pipe(p.stderr, .None, 0, .None, mut available, .None) == 0 || available == 0 {
+        return ""
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.resize(available.to_u64(), 0)
+    let got: Option<WinU32Out> = .Some(WinU32Out { value: 0 })
+    if WinPipeSys.read_file(ptr(p.stderr), mut buf.slice_mut(0, buf.len()), available, mut got, .None) == 0 {
+        return ""
+    }
+    std.text.from_utf8_lossy(buf.view_of()).trim().clone()
+}
+
+/// Closes the pipes and ends the child, giving it two seconds to exit by itself.
+pub fn Process.close(p: Process) needs { WinPipeSys } {
+    WinPipeSys.close_handle(p.stdin)
+    if WinPipeSys.wait_for_single_object(p.handle, 2000) != 0 {
+        let _ = WinPipeSys.terminate_process(ptr(p.handle), 1)
+    }
+    WinPipeSys.close_handle(p.stdout)
+    WinPipeSys.close_handle(p.stderr)
+    let _ = WinPipeSys.close_handle(p.handle)
+}
+
+/// Runs OpenSSH's `sftp` subsystem on `destination` (`user@host` or a `~/.ssh/config` alias).
+/// Authentication must not need typing: use a key or `ssh-agent`.
+pub fn Process.ssh(destination: str, port: u16) -> Process needs { WinPipeSys, std.sys.Env } fails { SftpError } {
+    if destination.starts_with("-") {
+        fail SftpError.Transport { message: "destination cannot start with '-'" }
+    }
+    let root = std.sys.Env.var("SystemRoot") ?? "C:\\Windows"
+    Process.spawn("$root\\System32\\OpenSSH\\ssh.exe", [
+        "-o", "BatchMode=yes", "-p", "$port", "-s", "--", destination.clone(), "sftp",
+    ])?
+}
+
+/// The SFTP stream of a running child.
+pub layer Stream.Process(p: Process): Stream needs { WinPipeSys } {
+    fn write_all(bytes: [u8]) fails { SftpError } {
+        let done: u64 = 0
+        while done < bytes.len() {
+            let n: Option<WinU32Out> = .Some(WinU32Out { value: 0 })
+            let want = std.num.min(bytes.len() - done, 65536)
+            let overlapped: Option<[u64]> = .None
+            if WinPipeSys.write_file(ptr(p.stdin), bytes[done..done + want], want.to_u32(), mut n, mut overlapped) == 0 {
+                fail SftpError.Transport { message: "write failed: ${p.diagnostics()}" }
+            }
+            done += match n { .Some(v) => v.value.to_u64(), .None => 0 }
+        }
+    }
+    fn read_some(mut into: std.bytes.Bytes) -> u64 fails { SftpError } {
+        let chunk = std.bytes.Bytes.new()
+        chunk.resize(65536, 0)
+        let got: Option<WinU32Out> = .Some(WinU32Out { value: 0 })
+        if WinPipeSys.read_file(ptr(p.stdout), mut chunk.slice_mut(0, chunk.len()), 65536, mut got, .None) == 0 {
+            fail SftpError.Transport { message: "connection closed: ${p.diagnostics()}" }
+        }
+        let n: u64 = match got { .Some(v) => v.value.to_u64(), .None => 0 }
+        into.push_bytes(chunk.view_range(0, n))
+        n
+    }
+}

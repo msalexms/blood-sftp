@@ -1,0 +1,61 @@
+/// `/`-separated remote path helpers.
+namespace sftp
+
+/// `dir` and `name` with exactly one `/` between them.
+pub fn join(dir: str, name: str) -> str {
+    if dir.ends_with("/") { "$dir$name" } else { "$dir/$name" }
+}
+
+/// Parent folder of a remote path (`/` for top-level entries).
+pub fn parent(path: str) -> str {
+    let n = path.len()
+    while n > 0 && path.byte(n - 1) == '/' {
+        n -= 1
+    }
+    while n > 0 && path.byte(n - 1) != '/' {
+        n -= 1
+    }
+    if n <= 1 { "/" } else { path[0..n - 1].clone() }
+}
+
+/// Whether `name` is a single path component that cannot escape the folder it is joined to:
+/// not empty, `.`, `..`, and without `/`, `\`, NUL or a Windows drive prefix.
+pub fn is_safe_name(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." {
+        return false
+    }
+    if name.contains("/") || name.contains("\\") || name.contains("\0") {
+        return false
+    }
+    !(name.len() >= 2 && name.byte(1) == ':')
+}
+
+/// A name that is not in `taken`: `a.txt`, `a copy.txt`, `a copy 2.txt`...
+pub fn unique_name(taken: [str], name: str) -> str {
+    if !has(taken, name) {
+        return name.clone()
+    }
+    let dot = name.len()
+    while dot > 0 && name.byte(dot - 1) != '.' {
+        dot -= 1
+    }
+    let cut = if dot > 1 { dot - 1 } else { name.len() }
+    let stem = name[0..cut].clone()
+    let ext = name[cut..name.len()].clone()
+    let candidate = "$stem copy$ext"
+    let n: u64 = 2
+    while has(taken, candidate) {
+        candidate = "$stem copy $n$ext"
+        n += 1
+    }
+    candidate
+}
+
+priv fn has(taken: [str], name: str) -> bool {
+    for t in taken {
+        if t == name {
+            return true
+        }
+    }
+    false
+}

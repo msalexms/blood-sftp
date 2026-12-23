@@ -1,0 +1,44 @@
+/// Whole-folder operations. None recurses, and symbolic links are never followed.
+namespace sftp
+
+/// Deletes a folder with everything inside it.
+pub fn Client.remove_tree(mut c: Client, path: str) needs { Stream } fails { SftpError } {
+    // Folders in discovery order: removing them in reverse removes children first.
+    let folders: Vec<str> = [path.clone()]
+    let next: u64 = 0
+    while next < folders.len() {
+        let dir = folders[next].clone()
+        for e in c.list_dir(dir)? {
+            if e.attrs.is_dir() {
+                folders.push(e.path.clone())
+            } else {
+                c.remove_file(e.path)?
+            }
+        }
+        next += 1
+    }
+    while next > 0 {
+        next -= 1
+        let dir = folders[next].clone()
+        c.remove_dir(dir)?
+    }
+}
+
+/// Total bytes of the files inside a folder.
+pub fn Client.tree_size(mut c: Client, path: str) -> u64 needs { Stream } fails { SftpError } {
+    let total: u64 = 0
+    let folders: Vec<str> = [path.clone()]
+    let next: u64 = 0
+    while next < folders.len() {
+        let dir = folders[next].clone()
+        for e in c.list_dir(dir)? {
+            if e.attrs.is_dir() {
+                folders.push(e.path.clone())
+            } else {
+                total += e.attrs.size ?? 0
+            }
+        }
+        next += 1
+    }
+    total
+}

@@ -1,0 +1,62 @@
+namespace sftp
+
+test "joins and parents" {
+    assert join("/a", "b") == "/a/b"
+    assert join("/", "b") == "/b"
+    assert parent("/a/b/c.txt") == "/a/b"
+    assert parent("/a") == "/"
+    assert parent("/") == "/"
+}
+
+test "rejects names that could escape their folder" {
+    for ok in ["a.txt", "README", ".env", "résumé.txt", "file with spaces"] {
+        assert is_safe_name(ok)
+    }
+    for bad in ["", ".", "..", "a/b", "a\\b", "a\0b", "/etc", "C:foo"] {
+        assert !is_safe_name(bad)
+    }
+}
+
+test "unique names never collide" {
+    assert unique_name(["x"], "a.txt") == "a.txt"
+    assert unique_name(["a.txt"], "a.txt") == "a copy.txt"
+    assert unique_name(["a.txt", "a copy.txt"], "a.txt") == "a copy 2.txt"
+    assert unique_name(["README"], "README") == "README copy"
+    assert unique_name([".env"], ".env") == ".env copy"
+}
+
+test "frames and decodes fields" {
+    let body = std.bytes.Bytes.new()
+    body.push_u32_be(7)
+    put_string(mut body, std.bytes.of_str("hi"))
+    let packet = frame(FXP_STATUS, body.view_of())
+    let data = packet.view_of().to_vec()
+    let at: u64 = 0
+    assert get_u32(data, mut at)? == 11
+    assert data[4] == FXP_STATUS
+    at = 5
+    assert get_u32(data, mut at)? == 7
+    assert get_string(data, mut at)? == "hi"
+    assert at == data.len()
+}
+
+test "decodes attributes and rejects truncated ones" {
+    let body = std.bytes.Bytes.new()
+    body.push_u32_be(1 | 4 | 8)
+    body.push_u64_be(1234)
+    body.push_u32_be(0x41ED)
+    body.push_u32_be(10)
+    body.push_u32_be(20)
+    let at: u64 = 0
+    let a = get_attrs(body.view_of(), mut at)?
+    assert (a.size ?? 0) == 1234
+    assert a.is_dir()
+    assert !a.is_symlink()
+    assert (a.modified ?? 0) == 20
+    at = 0
+    let cut = try { get_attrs(body.view_range(0, 6), mut at)?; false } catch {
+        SftpError.Protocol { .. } => true,
+        _ => false,
+    }
+    assert cut
+}

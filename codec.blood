@@ -1,0 +1,139 @@
+/// SFTP version 3 wire format (draft-ietf-secsh-filexfer-02). Pure: no I/O.
+namespace sftp
+
+pub const FXP_INIT: u8 = 1
+pub const FXP_VERSION: u8 = 2
+pub const FXP_OPEN: u8 = 3
+pub const FXP_CLOSE: u8 = 4
+pub const FXP_READ: u8 = 5
+pub const FXP_WRITE: u8 = 6
+pub const FXP_LSTAT: u8 = 7
+pub const FXP_OPENDIR: u8 = 11
+pub const FXP_READDIR: u8 = 12
+pub const FXP_REMOVE: u8 = 13
+pub const FXP_MKDIR: u8 = 14
+pub const FXP_RMDIR: u8 = 15
+pub const FXP_REALPATH: u8 = 16
+pub const FXP_STAT: u8 = 17
+pub const FXP_RENAME: u8 = 18
+pub const FXP_STATUS: u8 = 101
+pub const FXP_HANDLE: u8 = 102
+pub const FXP_DATA: u8 = 103
+pub const FXP_NAME: u8 = 104
+pub const FXP_ATTRS: u8 = 105
+
+pub const FX_OK: u32 = 0
+pub const FX_EOF: u32 = 1
+
+pub const FXF_READ: u32 = 1
+pub const FXF_WRITE: u32 = 2
+pub const FXF_CREAT: u32 = 8
+pub const FXF_TRUNC: u32 = 16
+
+priv const ATTR_SIZE: u32 = 1
+priv const ATTR_UIDGID: u32 = 2
+priv const ATTR_PERMISSIONS: u32 = 4
+priv const ATTR_ACMODTIME: u32 = 8
+priv const ATTR_EXTENDED: u32 = 2147483648
+
+/// Largest packet accepted from a server.
+pub const MAX_PACKET: u64 = 1048576
+
+@derive(std.Show)
+pub enum SftpError {
+    /// The server answered with a status other than OK.
+    Status { code: u32, message: str },
+    /// The bytes received are not valid SFTP.
+    Protocol { message: str },
+    /// The connection could not be opened, read or written.
+    Transport { message: str },
+}
+
+/// File attributes; a field is `.None` when the server did not send it.
+pub struct Attrs {
+    size: Option<u64> = .None
+    permissions: Option<u32> = .None
+    modified: Option<u32> = .None
+}
+
+pub fn Attrs.is_dir(a: Attrs) -> bool {
+    ((a.permissions ?? 0) & 0xF000) == 0x4000
+}
+
+pub fn Attrs.is_symlink(a: Attrs) -> bool {
+    ((a.permissions ?? 0) & 0xF000) == 0xA000
+}
+
+/// Builds one packet: length prefix, type, then the fields appended to `body`.
+pub fn frame(kind: u8, body: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(body.len() + 5)
+    out.push_u32_be((body.len() + 1).to_u32())
+    out.push_byte(kind)
+    out.push_bytes(body)
+    out
+}
+
+pub fn put_string(mut out: std.bytes.Bytes, s: [u8]) {
+    out.push_u32_be(s.len().to_u32())
+    out.push_bytes(s)
+}
+
+pub fn get_u32(data: [u8], mut at: u64) -> u32 fails { SftpError } {
+    if at + 4 > data.len() {
+        fail SftpError.Protocol { message: "truncated u32" }
+    }
+    let v: u32 = 0
+    for i in 0..4u64 {
+        v = (v << 8) | data[at + i].to_u32()
+    }
+    at += 4
+    v
+}
+
+pub fn get_u64(data: [u8], mut at: u64) -> u64 fails { SftpError } {
+    let high = get_u32(data, mut at)?
+    let low = get_u32(data, mut at)?
+    (high.to_u64() << 32) | low.to_u64()
+}
+
+pub fn get_bytes(data: [u8], mut at: u64) -> Vec<u8> fails { SftpError } {
+    let n = get_u32(data, mut at)?.to_u64()
+    if n > data.len() - at {
+        fail SftpError.Protocol { message: "truncated string" }
+    }
+    let out = data[at..at + n].to_vec()
+    at += n
+    out
+}
+
+pub fn get_string(data: [u8], mut at: u64) -> str fails { SftpError } {
+    let raw = get_bytes(data, mut at)?
+    std.text.from_utf8_lossy(raw)
+}
+
+pub fn get_attrs(data: [u8], mut at: u64) -> Attrs fails { SftpError } {
+    let flags = get_u32(data, mut at)?
+    let a = Attrs {}
+    if (flags & ATTR_SIZE) != 0 {
+        a.size = .Some(get_u64(data, mut at)?)
+    }
+    if (flags & ATTR_UIDGID) != 0 {
+        get_u32(data, mut at)?
+        get_u32(data, mut at)?
+    }
+    if (flags & ATTR_PERMISSIONS) != 0 {
+        a.permissions = .Some(get_u32(data, mut at)?)
+    }
+    if (flags & ATTR_ACMODTIME) != 0 {
+        get_u32(data, mut at)?
+        a.modified = .Some(get_u32(data, mut at)?)
+    }
+    if (flags & ATTR_EXTENDED) != 0 {
+        let count = get_u32(data, mut at)?
+        for _ in 0..count {
+            get_bytes(data, mut at)?
+            get_bytes(data, mut at)?
+        }
+    }
+    a
+}

@@ -1,0 +1,21 @@
+/// SFTP (protocol version 3) in Blood: codec, client, folder operations and a Windows
+/// transport that runs OpenSSH (`ssh -s <host> sftp`), so keys, agent and `known_hosts`
+/// behave exactly as they do for `ssh`.
+Package {
+    name: "sftp"
+    src: "."
+    ffi: Ffi {
+        symbols: [
+            "CreatePipe",
+            "SetHandleInformation",
+            "CreateProcessW",
+            "ReadFile",
+            "WriteFile",
+            "PeekNamedPipe",
+            "CloseHandle",
+            "TerminateProcess",
+            "WaitForSingleObject",
+            "GetLastError",
+        ]
+    }
+}
