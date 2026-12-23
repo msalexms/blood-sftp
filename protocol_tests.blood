@@ -4,6 +4,8 @@ namespace sftp
 priv service Wire {
     /// How many requests of this type the client has sent.
     fn sent(kind: u8) -> u64
+    /// The last packet sent, whole.
+    fn last() -> Vec<u8>
 }
 
 /// Answers the n-th packet it gets with the n-th of `replies`, then hangs up.
@@ -12,9 +14,11 @@ priv layer Stream.Script(replies: Vec<Vec<u8>>): Stream, Wire {
     let given: std.cell.Cell<u64> = std.cell.Cell.new<u64>(0u64)
     let closes: std.cell.Cell<u64> = std.cell.Cell.new<u64>(0u64)
     let removes: std.cell.Cell<u64> = std.cell.Cell.new<u64>(0u64)
+    let latest: std.sync.Shared<std.sync.Mutex<Vec<u8>>> = std.sync.Shared.new_mutex<Vec<u8>>([])
 
     fn write_all(bytes: [u8]) fails { SftpError } {
         asked.set(asked.get() + 1u64)
+        std.sync.Shared.with_mutex<Vec<u8>, ()>(latest, |mut v: Vec<u8>| { v = bytes.to_vec() })
         if bytes[4] == FXP_CLOSE {
             closes.set(closes.get() + 1u64)
         }
@@ -33,6 +37,7 @@ priv layer Stream.Script(replies: Vec<Vec<u8>>): Stream, Wire {
     }
     fn ready() -> bool fails { SftpError } { given.get() < asked.get() && given.get() < replies.len() }
     fn sent(kind: u8) -> u64 { if kind == FXP_CLOSE { closes.get() } else { removes.get() } }
+    fn last() -> Vec<u8> { std.sync.Shared.with_mutex<Vec<u8>, Vec<u8>>(latest, |mut v: Vec<u8>| { v.clone() }) }
 }
 
 /// A reply packet: type, the id when it isn't the version, and `rest`.
@@ -199,5 +204,93 @@ test "removing a link leaves what it points to" {
         let c = Client.connect()?
         c.remove_tree("/home/link")?
         assert Wire.sent(FXP_REMOVE) == 1
+    }
+}
+
+/// A version reply that announces these extensions, all in version 1.
+priv fn announces(list: [str]) -> Vec<u8> {
+    let b = number(3)
+    for name in list {
+        put_string(mut b, std.bytes.of_str(name))
+        put_string(mut b, std.bytes.of_str("1"))
+    }
+    packet(FXP_VERSION, 0, b)
+}
+
+/// The strings of the last request from the byte `at` on.
+priv fn strings(at: u64, count: u64) -> Vec<str> needs { Wire } fails { SftpError } {
+    let sent = Wire.last()
+    let out: Vec<str> = []
+    let i = at
+    for _ in 0..count {
+        out.push(get_string(sent, mut i)?)
+    }
+    out
+}
+
+test "attributes survive the trip, all of them" {
+    let a = Attrs {
+        size: .Some(5000000000), owner: .Some((1000, 100)), permissions: .Some(0x81A4),
+        accessed: .Some(7), modified: .Some(9),
+        extended: [Extension { name: "x@y", data: [1, 2] }],
+    }
+    let b = std.bytes.Bytes.new()
+    put_attrs(mut b, a)
+    let at: u64 = 0
+    let back = get_attrs(b.view_of(), mut at)?
+    assert at == b.len()
+    assert (back.size ?? 0) == 5000000000 && (back.permissions ?? 0) == 0x81A4
+    assert (back.accessed ?? 0) == 7 && (back.modified ?? 0) == 9
+    let .Some(owner) = back.owner else { assert false; return }
+    assert owner.0 == 1000 && owner.1 == 100
+    assert back.extended.len() == 1 && back.extended[0].name == "x@y" && back.extended[0].data.len() == 2
+    // One time alone fills both, and nothing at all is just the flags.
+    b.clear()
+    put_attrs(mut b, Attrs { modified: .Some(3) })
+    at = 0
+    assert (get_attrs(b.view_of(), mut at)?.accessed ?? 0) == 3
+    b.clear()
+    put_attrs(mut b, Attrs {})
+    assert b.len() == 4
+}
+
+test "a link is made in the order each server understands" {
+    provide { Stream.Script([announces([]), status(1, 0)]) } {
+        let c = Client.connect()?
+        c.make_link("target", "/link")?
+        assert Wire.last()[4] == FXP_SYMLINK
+        let sent = strings(9, 2)?
+        assert sent[0] == "/link" && sent[1] == "target"
+    }
+    provide { Stream.Script([announces(["posix-rename@openssh.com"]), status(1, 0)]) } {
+        let c = Client.connect()?
+        c.make_link("target", "/link")?
+        let sent = strings(9, 2)?
+        assert sent[0] == "target" && sent[1] == "/link"
+    }
+}
+
+test "extensions are used only when announced in the version known" {
+    provide { Stream.Script([announces(["posix-rename@openssh.com", "statvfs@openssh.com"]), status(1, 0)]) } {
+        let c = Client.connect()?
+        assert c.supports("posix-rename@openssh.com", "1") && !c.supports("posix-rename@openssh.com", "2")
+        c.replace("/a", "/b")?
+        assert Wire.last()[4] == FXP_EXTENDED
+        let sent = strings(9, 3)?
+        assert sent[0] == "posix-rename@openssh.com" && sent[1] == "/a" && sent[2] == "/b"
+        // Version 1 of this one isn't the one known, and the other is missing.
+        assert try { c.space("/")?; false } catch { SftpError.Status { code, .. } => code == 8, _ => false }
+        assert try { c.hard_link("/a", "/b")?; false } catch { SftpError.Status { code, .. } => code == 8, _ => false }
+    }
+}
+
+test "the answer of an extension" {
+    let answer = std.bytes.Bytes.new()
+    answer.push_u32_be(77)
+    provide { Stream.Script([version(3), packet(FXP_EXTENDED_REPLY, 1, answer), status(2, 0), status(3, 8)]) } {
+        let c = Client.connect()?
+        assert c.extended("a@b", [])?.len() == 4
+        assert c.extended("a@b", [])?.is_empty()
+        assert try { c.extended("a@b", [])?; false } catch { SftpError.Status { code, .. } => code == 8, _ => false }
     }
 }

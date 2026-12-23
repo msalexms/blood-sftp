@@ -12,7 +12,7 @@ In your `package.blood` (replace `OWNER` with the account that hosts the reposit
 
 ```blood
 deps: [
-    Dep { name: "sftp", source: .Git { url: "https://github.com/OWNER/blood-sftp", tag: "v0.5.0" }, allow_ffi: true }
+    Dep { name: "sftp", source: .Git { url: "https://github.com/OWNER/blood-sftp", tag: "v0.6.0" }, allow_ffi: true }
 ]
 ```
 
@@ -57,7 +57,11 @@ fn list_home() needs { sftp.WinPipeSys, std.sys.Env, std.sys.Stdio } fails { sft
 | Session | `Client.connect`, or `Client.begin` and `finish_connect` to not wait; `realpath` |
 | Files | `read_file`, `write_file`, `stat`, `lstat`, `rename`, `remove_file` |
 | Without waiting | `Client.download` and `Client.upload`, then `poll` from your loop and `finish` |
-| Folders | `list_dir`, `make_dir`, `remove_dir`, `remove_tree`, `tree_size` |
+| Attributes | `set_attrs`, `file_attrs`, `set_file_attrs`: size, owner, permissions and times |
+| Open files | `open` with `FXF_` flags, `read_at`, `write_at`, `close_file` |
+| Links | `read_link`, `make_link`, `hard_link` |
+| Extensions | `supports`, `replace` (rename over a file), `sync`, `space`, `extended` |
+| Folders | `list_dir`, `make_dir`, `make_dir_with`, `remove_dir`, `remove_tree`, `tree_size` |
 | Paths | `join`, `parent`, `is_safe_name`, `unique_name` |
 | Transport | `Process.ssh`, `Process.spawn`, `Stream.Process`, or your own `Stream` layer |
 
@@ -67,8 +71,10 @@ SFTP version 3, [draft-ietf-secsh-filexfer-02](https://datatracker.ietf.org/doc/
 the version OpenSSH speaks. `protocol_tests.blood` checks what the client does with servers that
 break it. SSH itself (RFC 4251 to 4254) is OpenSSH's job.
 
-Not covered: `FSTAT`, `SETSTAT`, `FSETSTAT`, `READLINK`, `SYMLINK` and `EXTENDED`. Extensions the
-server announces are ignored, as the draft asks.
+Every request of the draft is covered. Of [OpenSSH's extensions](https://github.com/openssh/openssh-portable/blob/master/PROTOCOL),
+`posix-rename`, `hardlink`, `fsync` and `statvfs` have their own function, used only when the server
+announces them in the version known; `extended` sends any other. Links are made with the arguments
+in the order of the draft or in OpenSSH's, which is the opposite, depending on what the server is.
 
 ## Limits
 

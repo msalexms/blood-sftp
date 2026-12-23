@@ -8,6 +8,9 @@ pub const FXP_CLOSE: u8 = 4
 pub const FXP_READ: u8 = 5
 pub const FXP_WRITE: u8 = 6
 pub const FXP_LSTAT: u8 = 7
+pub const FXP_FSTAT: u8 = 8
+pub const FXP_SETSTAT: u8 = 9
+pub const FXP_FSETSTAT: u8 = 10
 pub const FXP_OPENDIR: u8 = 11
 pub const FXP_READDIR: u8 = 12
 pub const FXP_REMOVE: u8 = 13
@@ -16,19 +19,27 @@ pub const FXP_RMDIR: u8 = 15
 pub const FXP_REALPATH: u8 = 16
 pub const FXP_STAT: u8 = 17
 pub const FXP_RENAME: u8 = 18
+pub const FXP_READLINK: u8 = 19
+pub const FXP_SYMLINK: u8 = 20
 pub const FXP_STATUS: u8 = 101
 pub const FXP_HANDLE: u8 = 102
 pub const FXP_DATA: u8 = 103
 pub const FXP_NAME: u8 = 104
 pub const FXP_ATTRS: u8 = 105
+pub const FXP_EXTENDED: u8 = 200
+pub const FXP_EXTENDED_REPLY: u8 = 201
 
 pub const FX_OK: u32 = 0
 pub const FX_EOF: u32 = 1
 
 pub const FXF_READ: u32 = 1
 pub const FXF_WRITE: u32 = 2
+/// Every write goes to the end, whatever its offset.
+pub const FXF_APPEND: u32 = 4
 pub const FXF_CREAT: u32 = 8
 pub const FXF_TRUNC: u32 = 16
+/// With `FXF_CREAT`, fails when the file exists.
+pub const FXF_EXCL: u32 = 32
 
 priv const ATTR_SIZE: u32 = 1
 priv const ATTR_UIDGID: u32 = 2
@@ -61,11 +72,24 @@ pub enum SftpError {
     Transport { message: str },
 }
 
-/// File attributes; a field is `.None` when the server did not send it.
+/// A name and its data, both decided by whoever made the extension.
+pub struct Extension {
+    name: str
+    data: Vec<u8>
+}
+
+/// File attributes; a field is `.None` when the server did not send it, or when you don't want to
+/// change it.
 pub struct Attrs {
     size: Option<u64> = .None
+    /// User and group numbers.
+    owner: Option<(u32, u32)> = .None
+    /// The type of file and its mode bits, as in POSIX `st_mode`.
     permissions: Option<u32> = .None
+    /// Seconds since 1970. The protocol sends both times or neither.
+    accessed: Option<u32> = .None
     modified: Option<u32> = .None
+    extended: Vec<Extension> = []
 }
 
 pub fn Attrs.is_dir(a: Attrs) -> bool {
@@ -130,22 +154,54 @@ pub fn get_attrs(data: [u8], mut at: u64) -> Attrs fails { SftpError } {
         a.size = .Some(get_u64(data, mut at)?)
     }
     if (flags & ATTR_UIDGID) != 0 {
-        get_u32(data, mut at)?
-        get_u32(data, mut at)?
+        let user = get_u32(data, mut at)?
+        a.owner = .Some((user, get_u32(data, mut at)?))
     }
     if (flags & ATTR_PERMISSIONS) != 0 {
         a.permissions = .Some(get_u32(data, mut at)?)
     }
     if (flags & ATTR_ACMODTIME) != 0 {
-        get_u32(data, mut at)?
+        a.accessed = .Some(get_u32(data, mut at)?)
         a.modified = .Some(get_u32(data, mut at)?)
     }
     if (flags & ATTR_EXTENDED) != 0 {
         let count = get_u32(data, mut at)?
         for _ in 0..count {
-            get_bytes(data, mut at)?
-            get_bytes(data, mut at)?
+            let name = get_string(data, mut at)?
+            a.extended.push(Extension { name, data: get_bytes(data, mut at)? })
         }
     }
     a
+}
+
+/// Appends `a`. With only one of the two times, the other gets the same value.
+pub fn put_attrs(mut out: std.bytes.Bytes, a: Attrs) {
+    let flags: u32 = 0
+    if a.size.is_some() { flags = flags | ATTR_SIZE }
+    if a.owner.is_some() { flags = flags | ATTR_UIDGID }
+    if a.permissions.is_some() { flags = flags | ATTR_PERMISSIONS }
+    if a.accessed.is_some() || a.modified.is_some() { flags = flags | ATTR_ACMODTIME }
+    if !a.extended.is_empty() { flags = flags | ATTR_EXTENDED }
+    out.push_u32_be(flags)
+    if a.size is .Some(size) {
+        out.push_u64_be(size)
+    }
+    if a.owner is .Some(owner) {
+        out.push_u32_be(owner.0)
+        out.push_u32_be(owner.1)
+    }
+    if a.permissions is .Some(mode) {
+        out.push_u32_be(mode)
+    }
+    if a.accessed.is_some() || a.modified.is_some() {
+        out.push_u32_be(a.accessed ?? (a.modified ?? 0))
+        out.push_u32_be(a.modified ?? (a.accessed ?? 0))
+    }
+    if !a.extended.is_empty() {
+        out.push_u32_be(a.extended.len().to_u32())
+        for e in a.extended {
+            put_string(mut out, std.bytes.of_str(e.name))
+            put_string(mut out, e.data)
+        }
+    }
 }

@@ -17,12 +17,16 @@ pub struct Client {
     priv rx: std.bytes.Bytes
     /// Replies to other requests in flight, read while waiting for one.
     priv early: Vec<Vec<u8>>
+    /// What the server announced beside its version.
+    priv extensions: Vec<Extension>
 }
 
 pub struct Entry {
     name: str
     path: str
     attrs: Attrs
+    /// The entry as `ls -l` shows it, for people to read: its format is the server's.
+    long_name: str = ""
 }
 
 priv const CHUNK: u64 = 32768
@@ -38,7 +42,7 @@ pub fn Client.connect() -> Client needs { Stream } fails { SftpError } {
 
 /// The first half of `connect`, which doesn't wait. Call `finish_connect` when `Stream.ready`.
 pub fn Client.begin() -> Client needs { Stream } fails { SftpError } {
-    let c = Client { next_id: 1, rx: std.bytes.Bytes.new(), early: [] }
+    let c = Client { next_id: 1, rx: std.bytes.Bytes.new(), early: [], extensions: [] }
     let body = std.bytes.Bytes.new()
     body.push_u32_be(3)
     Stream.write_all(frame(FXP_INIT, body.view_of()).view_of())?
@@ -59,9 +63,19 @@ pub fn Client.finish_connect(mut c: Client) needs { Stream } fails { SftpError }
     }
     // The rest is name and data pairs of extensions, all of them optional to know.
     while at < reply.len() {
-        get_bytes(reply, mut at)?
-        get_bytes(reply, mut at)?
+        let name = get_string(reply, mut at)?
+        c.extensions.push(Extension { name, data: get_bytes(reply, mut at)? })
     }
+}
+
+/// Whether the server announced the extension `name` in this `version` (`"1"`).
+pub fn Client.supports(c: Client, name: str, version: str) -> bool {
+    for e in c.extensions {
+        if e.name == name && std.bytes.eq(e.data, std.bytes.of_str(version)) {
+            return true
+        }
+    }
+    false
 }
 
 /// The next packet without its length prefix: type byte, then payload.
@@ -206,7 +220,11 @@ priv fn Client.path_op(mut c: Client, kind: u8, path: str) needs { Stream } fail
 
 /// The server's absolute, canonical form of `path` (`.` is the home folder).
 pub fn Client.realpath(mut c: Client, path: str) -> str needs { Stream } fails { SftpError } {
-    let reply = c.request(FXP_REALPATH, path_field(path).view_of())?
+    c.one_name(FXP_REALPATH, path)?
+}
+
+priv fn Client.one_name(mut c: Client, kind: u8, path: str) -> str needs { Stream } fails { SftpError } {
+    let reply = c.request(kind, path_field(path).view_of())?
     expect(reply, FXP_NAME)?
     let at: u64 = 5
     let count = get_u32(reply, mut at)?
@@ -232,9 +250,41 @@ priv fn Client.stat_as(mut c: Client, kind: u8, path: str) -> Attrs needs { Stre
     get_attrs(reply, mut at)?
 }
 
-pub fn Client.make_dir(mut c: Client, path: str) needs { Stream } fails { SftpError } {
+/// Changes the attributes of `path` that `attrs` has: a size cuts or grows the file.
+pub fn Client.set_attrs(mut c: Client, path: str, attrs: Attrs) needs { Stream } fails { SftpError } {
     let b = path_field(path)
-    b.push_u32_be(0)
+    put_attrs(mut b, attrs)
+    expect_ok(c.request(FXP_SETSTAT, b.view_of())?)?
+}
+
+/// Where a symbolic link leads, as it was written: it may be relative to the link's folder.
+pub fn Client.read_link(mut c: Client, path: str) -> str needs { Stream } fails { SftpError } {
+    c.one_name(FXP_READLINK, path)?
+}
+
+/// Makes the symbolic link `path`, which leads to `target`.
+pub fn Client.make_link(mut c: Client, target: str, path: str) needs { Stream } fails { SftpError } {
+    // The draft puts the link first. OpenSSH, and those that copy it, put it last and say so in
+    // their documentation; they are told by the extensions they announce.
+    let swapped: bool = false
+    for e in c.extensions {
+        if e.name.ends_with("@openssh.com") {
+            swapped = true
+        }
+    }
+    let b = path_field(if swapped { target } else { path })
+    put_string(mut b, std.bytes.of_str(if swapped { path } else { target }))
+    expect_ok(c.request(FXP_SYMLINK, b.view_of())?)?
+}
+
+pub fn Client.make_dir(mut c: Client, path: str) needs { Stream } fails { SftpError } {
+    c.make_dir_with(path, Attrs {})?
+}
+
+/// Makes a folder with these attributes, such as its permissions.
+pub fn Client.make_dir_with(mut c: Client, path: str, attrs: Attrs) needs { Stream } fails { SftpError } {
+    let b = path_field(path)
+    put_attrs(mut b, attrs)
     expect_ok(c.request(FXP_MKDIR, b.view_of())?)?
 }
 
@@ -247,6 +297,7 @@ pub fn Client.remove_dir(mut c: Client, path: str) needs { Stream } fails { Sftp
     c.path_op(FXP_RMDIR, path)?
 }
 
+/// Renames; the protocol says it fails when `to` exists. See `replace`.
 pub fn Client.rename(mut c: Client, from: str, to: str) needs { Stream } fails { SftpError } {
     let b = path_field(from)
     put_string(mut b, std.bytes.of_str(to))
@@ -304,14 +355,14 @@ priv fn Client.read_entries(mut c: Client, handle: [u8], path: str) -> Vec<Entry
         }
         for _ in 0..count {
             let name = get_string(reply, mut at)?
-            get_bytes(reply, mut at)?
+            let long_name = get_string(reply, mut at)?
             let attrs = get_attrs(reply, mut at)?
             if name.is_empty() || name.contains("/") || name.contains("\0") {
                 // Names have no path in them. One with `../` could lead a copy or a delete away.
                 fail SftpError.Protocol { message: "bad file name from the server" }
             }
             if name != "." && name != ".." {
-                out.push(Entry { path: join(path, name), name: move name, attrs: move attrs })
+                out.push(Entry { path: join(path, name), name: move name, attrs: move attrs, long_name })
             }
         }
     }
@@ -368,16 +419,154 @@ pub fn Client.write_file(mut c: Client, path: str, data: [u8]) needs { Stream } 
 }
 
 priv fn Client.write_all(mut c: Client, handle: [u8], data: [u8]) needs { Stream } fails { SftpError } {
+    c.write_from(handle, 0, data)?
+}
+
+priv fn Client.write_from(mut c: Client, handle: [u8], start: u64, data: [u8]) needs { Stream } fails { SftpError } {
     let offset: u64 = 0
     while offset < data.len() {
         let end = std.num.min(offset + CHUNK, data.len())
         let ask = std.bytes.Bytes.new()
         put_string(mut ask, handle)
-        ask.push_u64_be(offset)
+        ask.push_u64_be(start + offset)
         put_string(mut ask, data[offset..end])
         expect_ok(c.request(FXP_WRITE, ask.view_of())?)?
         offset = end
     }
+}
+
+/// A file open on the server, for reading and writing at any place. Close it with `close_file`.
+pub struct File {
+    priv handle: Vec<u8>
+}
+
+/// Opens `path` with `FXF_` flags together (`FXF_WRITE | FXF_CREAT | FXF_EXCL`). `attrs` are for
+/// a file that is created.
+pub fn Client.open(mut c: Client, path: str, flags: u32, attrs: Attrs) -> File needs { Stream } fails { SftpError } {
+    let b = path_field(path)
+    b.push_u32_be(flags)
+    put_attrs(mut b, attrs)
+    File { handle: c.open_handle(FXP_OPEN, b.view_of())? }
+}
+
+/// Up to `len` bytes from `offset`, and never more than 32768: the server may also send fewer.
+/// Empty at the end of the file.
+pub fn Client.read_at(mut c: Client, file: File, offset: u64, len: u64) -> Vec<u8> needs { Stream } fails { SftpError } {
+    let want = std.num.min(len, CHUNK)
+    if want == 0 {
+        return []
+    }
+    let ask = std.bytes.Bytes.new()
+    put_string(mut ask, file.handle)
+    ask.push_u64_be(offset)
+    ask.push_u32_be(want.to_u32())
+    let reply = c.request(FXP_READ, ask.view_of())?
+    if status_of(reply)? is .Some(status) {
+        if status.0 == FX_EOF {
+            return []
+        }
+    }
+    expect(reply, FXP_DATA)?
+    let at: u64 = 5
+    let data = get_bytes(reply, mut at)?
+    if data.len() == 0 || data.len() > want {
+        fail SftpError.Protocol { message: "bad data packet" }
+    }
+    data
+}
+
+/// Writes all of `data` at `offset`, growing the file when it goes past its end.
+pub fn Client.write_at(mut c: Client, file: File, offset: u64, data: [u8]) needs { Stream } fails { SftpError } {
+    c.write_from(file.handle, offset, data)?
+}
+
+/// The attributes of an open file.
+pub fn Client.file_attrs(mut c: Client, file: File) -> Attrs needs { Stream } fails { SftpError } {
+    let b = std.bytes.Bytes.new()
+    put_string(mut b, file.handle)
+    let reply = c.request(FXP_FSTAT, b.view_of())?
+    expect(reply, FXP_ATTRS)?
+    let at: u64 = 5
+    get_attrs(reply, mut at)?
+}
+
+/// Like `set_attrs`, on an open file.
+pub fn Client.set_file_attrs(mut c: Client, file: File, attrs: Attrs) needs { Stream } fails { SftpError } {
+    let b = std.bytes.Bytes.new()
+    put_string(mut b, file.handle)
+    put_attrs(mut b, attrs)
+    expect_ok(c.request(FXP_FSETSTAT, b.view_of())?)?
+}
+
+/// Closes a file. An error here can be a write that didn't reach the disk.
+pub fn Client.close_file(mut c: Client, file: File) needs { Stream } fails { SftpError } {
+    c.close_handle(file.handle)?
+}
+
+// Extensions. A server that lacks one answers with status 8, or can be asked with `supports`.
+
+/// Sends the extension request `name` with its own `data` and returns the data of the answer,
+/// empty when it is just OK.
+pub fn Client.extended(mut c: Client, name: str, data: [u8]) -> Vec<u8> needs { Stream } fails { SftpError } {
+    let b = path_field(name)
+    b.push_bytes(data)
+    let reply = c.request(FXP_EXTENDED, b.view_of())?
+    if status_of(reply)? is .Some(_) {
+        expect_ok(reply)?
+        return []
+    }
+    expect(reply, FXP_EXTENDED_REPLY)?
+    reply[5..reply.len()].to_vec()
+}
+
+priv fn Client.known(mut c: Client, name: str, version: str) fails { SftpError } {
+    if !c.supports(name, version) {
+        fail SftpError.Status { code: 8, message: "the server has no $name" }
+    }
+}
+
+/// Renames over `to` in one step when it exists (`posix-rename@openssh.com`).
+pub fn Client.replace(mut c: Client, from: str, to: str) needs { Stream } fails { SftpError } {
+    c.known("posix-rename@openssh.com", "1")?
+    let b = path_field(from)
+    put_string(mut b, std.bytes.of_str(to))
+    let _ = c.extended("posix-rename@openssh.com", b.view_of())?
+}
+
+/// Gives the file `path` a second name, `to` (`hardlink@openssh.com`).
+pub fn Client.hard_link(mut c: Client, path: str, to: str) needs { Stream } fails { SftpError } {
+    c.known("hardlink@openssh.com", "1")?
+    let b = path_field(path)
+    put_string(mut b, std.bytes.of_str(to))
+    let _ = c.extended("hardlink@openssh.com", b.view_of())?
+}
+
+/// Waits until what was written to `file` is on the server's disk (`fsync@openssh.com`).
+pub fn Client.sync(mut c: Client, file: File) needs { Stream } fails { SftpError } {
+    c.known("fsync@openssh.com", "1")?
+    let b = std.bytes.Bytes.new()
+    put_string(mut b, file.handle)
+    let _ = c.extended("fsync@openssh.com", b.view_of())?
+}
+
+/// Bytes of a file system.
+@derive(Copy)
+pub struct Space {
+    total: u64
+    /// Those that a normal user can still fill.
+    free: u64
+}
+
+/// The room in the file system that holds `path` (`statvfs@openssh.com`).
+pub fn Client.space(mut c: Client, path: str) -> Space needs { Stream } fails { SftpError } {
+    c.known("statvfs@openssh.com", "2")?
+    let data = c.extended("statvfs@openssh.com", path_field(path).view_of())?
+    let at: u64 = 8
+    let unit = get_u64(data, mut at)?
+    let blocks = get_u64(data, mut at)?
+    get_u64(data, mut at)?
+    let available = get_u64(data, mut at)?
+    Space { total: unit.saturating_mul(blocks), free: unit.saturating_mul(available) }
 }
 
 // Transfers in steps. In this file because they use the client's private requests.

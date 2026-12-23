@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.0
+
+The rest of the protocol:
+
+- Open files: `open`, `read_at`, `write_at`, `file_attrs`, `set_file_attrs`, `close_file`, and the
+  flags to append and to create only.
+- `set_attrs`, `make_dir_with`, `read_link` and `make_link`.
+- `Attrs` has the owner, both times and extended attributes; `Entry` has `long_name`.
+- Extensions: `supports`, `extended`, `replace`, `hard_link`, `sync` and `space`.
+
 ## 0.5.0
 
 Read against draft-ietf-secsh-filexfer-02:

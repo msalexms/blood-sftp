@@ -80,6 +80,46 @@ priv fn exercise(root: str) needs { Stream } fails { SftpError } {
     cut_up.finish(mut c)?
     assert (c.stat(copy)?.size ?? 0) == 10
 
+    // An open file: written in the middle, cut, and refused when it must be new.
+    let odd = join(dir, "odd.txt")
+    let f = c.open(odd, FXF_READ | FXF_WRITE | FXF_CREAT | FXF_EXCL, Attrs {})?
+    c.write_at(f, 0, std.bytes.of_str("hello world"))?
+    c.write_at(f, 6, std.bytes.of_str("there"))?
+    assert std.text.from_utf8_lossy(c.read_at(f, 6, 100)?) == "there"
+    assert c.read_at(f, 11, 100)?.is_empty()
+    c.set_file_attrs(f, Attrs { size: .Some(5) })?
+    assert (c.file_attrs(f)?.size ?? 0) == 5
+    if c.supports("fsync@openssh.com", "1") {
+        c.sync(f)?
+    }
+    c.close_file(f)?
+    let twice = try { c.open(odd, FXF_WRITE | FXF_CREAT | FXF_EXCL, Attrs {})?; false } catch { SftpError.Status { .. } => true, _ => false }
+    assert twice
+    let more = c.open(odd, FXF_WRITE | FXF_APPEND, Attrs {})?
+    c.write_at(more, 0, std.bytes.of_str("!"))?
+    c.close_file(more)?
+    assert std.text.from_utf8_lossy(c.read_file(odd, 100)?) == "hello!"
+    c.set_attrs(odd, Attrs { accessed: .Some(1000000000), modified: .Some(1100000000) })?
+    let stamped = c.stat(odd)?
+    assert (stamped.accessed ?? 0) == 1000000000 && (stamped.modified ?? 0) == 1100000000
+    assert stamped.owner.is_some()
+
+    // What OpenSSH adds.
+    assert c.supports("posix-rename@openssh.com", "1")
+    let over = try { c.rename(odd, copy)?; false } catch { SftpError.Status { .. } => true, _ => false }
+    assert over
+    c.replace(odd, copy)?
+    assert (c.stat(copy)?.size ?? 0) == 6
+    c.hard_link(copy, odd)?
+    assert (c.stat(odd)?.size ?? 0) == 6
+    let space = c.space(dir)?
+    assert space.total > 0 && space.free <= space.total
+    c.make_link("copy.bin", join(dir, "link"))?
+    // Git's server may copy the file instead of linking to it.
+    if c.lstat(join(dir, "link"))?.is_symlink() {
+        assert c.read_link(join(dir, "link"))? == "copy.bin"
+    }
+
     c.remove_tree(dir)?
     let gone = try { c.stat(dir)?; false } catch { SftpError.Status { .. } => true, _ => false }
     assert gone
