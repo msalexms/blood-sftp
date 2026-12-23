@@ -12,7 +12,7 @@ In your `package.blood` (replace `OWNER` with the account that hosts the reposit
 
 ```blood
 deps: [
-    Dep { name: "sftp", source: .Git { url: "https://github.com/OWNER/blood-sftp", tag: "v0.1.0" }, allow_ffi: true }
+    Dep { name: "sftp", source: .Git { url: "https://github.com/OWNER/blood-sftp", tag: "v0.2.0" }, allow_ffi: true }
 ]
 ```
 
