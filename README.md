@@ -26,7 +26,7 @@ namespace app
 pub fn main() -> u8 {
     provide { std.sys.Host, sftp.WinPipeSys } {
         try { list_home()? } catch {
-            sftp.SftpError { .. } => return 1,
+            _ => return 1,
         }
     }
     0
