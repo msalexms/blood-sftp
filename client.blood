@@ -1,4 +1,5 @@
-/// A synchronous SFTP client: one request in flight at a time, over any `Stream`.
+/// A synchronous SFTP client over any `Stream`: every call here waits for its answer. For moving a
+/// file without waiting, see `Download` and `Upload`.
 namespace sftp
 
 /// The byte stream to an `sftp` subsystem. Provide `Stream.Process` (see the Windows
@@ -7,11 +8,15 @@ pub service Stream {
     fn write_all(bytes: [u8]) fails { SftpError };
     /// Appends at least one byte to `into`; returns 0 at end of stream.
     fn read_some(mut into: std.bytes.Bytes) -> u64 fails { SftpError };
+    /// Whether `read_some` would return at once.
+    fn ready() -> bool fails { SftpError };
 }
 
 pub struct Client {
     priv next_id: u32
     priv rx: std.bytes.Bytes
+    /// Replies to other requests in flight, read while waiting for one.
+    priv early: Vec<Vec<u8>>
 }
 
 pub struct Entry {
@@ -21,10 +26,11 @@ pub struct Entry {
 }
 
 priv const CHUNK: u64 = 32768
+priv const MAX_EARLY: u64 = 64
 
 /// Exchanges versions with the server.
 pub fn Client.connect() -> Client needs { Stream } fails { SftpError } {
-    let c = Client { next_id: 1, rx: std.bytes.Bytes.new() }
+    let c = Client { next_id: 1, rx: std.bytes.Bytes.new(), early: [] }
     let body = std.bytes.Bytes.new()
     body.push_u32_be(3)
     Stream.write_all(frame(FXP_INIT, body.view_of()).view_of())?
@@ -59,18 +65,78 @@ priv fn Client.fill(mut c: Client, n: u64) needs { Stream } fails { SftpError } 
 
 /// Sends a request and returns the reply (type byte, request id, payload).
 priv fn Client.request(mut c: Client, kind: u8, fields: [u8]) -> Vec<u8> needs { Stream } fails { SftpError } {
+    let id = c.send(kind, fields)?
+    loop {
+        let reply = c.read_packet()?
+        if reply_id(reply)? == id {
+            return reply
+        }
+        c.keep_early(move reply)?
+    }
+}
+
+priv fn reply_id(reply: [u8]) -> u32 fails { SftpError } {
+    let at: u64 = 1
+    get_u32(reply, mut at)?
+}
+
+/// Sets aside a reply that belongs to a transfer. A server that answers more than was asked is
+/// broken, so this is bounded.
+priv fn Client.keep_early(mut c: Client, move reply: Vec<u8>) fails { SftpError } {
+    if c.early.len() >= MAX_EARLY {
+        fail SftpError.Protocol { message: "reply for another request" }
+    }
+    c.early.push(move reply)
+}
+
+/// Sends a request without waiting and returns its id.
+priv fn Client.send(mut c: Client, kind: u8, fields: [u8]) -> u32 needs { Stream } fails { SftpError } {
     let id = c.next_id
     c.next_id = if id == 4294967295 { 1 } else { id + 1 }
     let body = std.bytes.Bytes.with_capacity(fields.len() + 4)
     body.push_u32_be(id)
     body.push_bytes(fields)
     Stream.write_all(frame(kind, body.view_of()).view_of())?
-    let reply = c.read_packet()?
-    let at: u64 = 1
-    if get_u32(reply, mut at)? != id {
-        fail SftpError.Protocol { message: "reply for another request" }
+    id
+}
+
+/// Item `i` of `v`, removed. Callers check that it is there.
+priv fn take<T>(mut v: Vec<T>, i: u64) -> T fails { SftpError } {
+    try { v.remove(i)? } catch {
+        std.NotFound { .. } => fail SftpError.Protocol { message: "lost track of a request" },
     }
-    reply
+}
+
+/// The reply to request `id` if it has already arrived.
+priv fn Client.try_reply(mut c: Client, id: u32) -> Option<Vec<u8>> needs { Stream } fails { SftpError } {
+    loop {
+        for i in 0..c.early.len() {
+            if reply_id(c.early[i])? == id {
+                return .Some(take(mut c.early, i)?)
+            }
+        }
+        while !c.has_packet()? {
+            if !Stream.ready()? {
+                return .None
+            }
+            if Stream.read_some(mut c.rx)? == 0 {
+                fail SftpError.Transport { message: "connection closed" }
+            }
+        }
+        let reply = c.read_packet()?
+        c.keep_early(move reply)?
+    }
+}
+
+/// Whether a whole packet is buffered.
+priv fn Client.has_packet(c: Client) -> bool fails { SftpError } {
+    if c.rx.len() < 4 {
+        return false
+    }
+    let at: u64 = 0
+    let n = get_u32(c.rx.view_of(), mut at)?.to_u64()
+    // `read_packet` reports a bad length.
+    n > MAX_PACKET || c.rx.len() >= 4 + n
 }
 
 /// Turns a STATUS reply other than OK into an error; `.Some` carries its code.
@@ -257,4 +323,178 @@ pub fn Client.write_file(mut c: Client, path: str, data: [u8]) needs { Stream } 
         offset = end
     }
     c.close_handle(handle)?
+}
+
+// Transfers in steps. In this file because they use the client's private requests.
+//
+// Moving one file in small steps that never wait for the server, so a program with a window can
+// call `poll` from its loop. Several requests travel at once, which also makes this faster than
+// `read_file` and `write_file` on a distant server. Other calls on the same `Client` may be made
+// between polls. When a step fails, still call `finish`, which clears what is on its way.
+
+/// Requests in flight. Together they fit in the pipe to the child, so sending never waits.
+priv const DOWN_WINDOW: u64 = 16
+priv const UP_WINDOW: u64 = 6
+
+priv struct Piece {
+    id: u32
+    at: u64
+    len: u64
+}
+
+/// A file being read. Pass the bytes from each `poll` to wherever they go, in order.
+pub struct Download {
+    priv handle: Vec<u8>
+    priv pieces: Vec<Piece>
+    priv next: u64
+    priv given: u64
+    priv ended: bool
+}
+
+/// Opens the remote file `path` for reading.
+pub fn Client.download(mut c: Client, path: str) -> Download needs { Stream } fails { SftpError } {
+    let open = path_field(path)
+    open.push_u32_be(FXF_READ)
+    open.push_u32_be(0)
+    Download { handle: c.open_handle(FXP_OPEN, open.view_of())?, pieces: [], next: 0, given: 0, ended: false }
+}
+
+/// Bytes handed out so far.
+pub fn Download.received(d: Download) -> u64 { d.given }
+
+/// Whether the whole file was handed out. Then call `finish`.
+pub fn Download.is_done(d: Download) -> bool { d.ended && d.pieces.is_empty() }
+
+priv fn Client.ask_piece(mut c: Client, handle: [u8], at: u64, len: u64) -> Piece needs { Stream } fails { SftpError } {
+    let ask = std.bytes.Bytes.new()
+    put_string(mut ask, handle)
+    ask.push_u64_be(at)
+    ask.push_u32_be(len.to_u32())
+    Piece { id: c.send(FXP_READ, ask.view_of())?, at, len }
+}
+
+/// The bytes that have arrived since the last call, without waiting; often none.
+pub fn Download.poll(mut d: Download, mut c: Client) -> std.bytes.Bytes needs { Stream } fails { SftpError } {
+    let out = std.bytes.Bytes.new()
+    while !d.ended && d.pieces.len() < DOWN_WINDOW {
+        d.pieces.push(c.ask_piece(d.handle, d.next, CHUNK)?)
+        d.next += CHUNK
+    }
+    // Only the first piece is looked at: later ones wait in the client until their turn.
+    while !d.pieces.is_empty() {
+        let .Some(reply) = c.try_reply(d.pieces[0].id)? else { break }
+        let piece = take(mut d.pieces, 0)?
+        if status_of(reply)? is .Some(status) {
+            if status.0 != FX_EOF {
+                fail SftpError.Status { code: status.0, message: status.1.clone() }
+            }
+            d.ended = true
+            continue
+        }
+        expect(reply, FXP_DATA)?
+        let at: u64 = 5
+        let data = get_bytes(reply, mut at)?
+        if data.len() == 0 || data.len() > piece.len {
+            fail SftpError.Protocol { message: "bad data packet" }
+        }
+        if d.ended {
+            // The file grew after its end was seen; what follows would leave a hole.
+            continue
+        }
+        out.push_bytes(data)
+        d.given += data.len()
+        if data.len() < piece.len {
+            // A short answer: ask for the rest before anything that follows it.
+            let rest = c.ask_piece(d.handle, piece.at + data.len(), piece.len - data.len())?
+            try { d.pieces.insert(0, move rest)? } catch { std.NotFound { .. } => {} }
+        }
+    }
+    out
+}
+
+/// Closes the remote file. Before the end it is also how to cancel: it waits for the few
+/// answers still on their way.
+pub fn Download.finish(d: Download, mut c: Client) needs { Stream } fails { SftpError } {
+    for piece in d.pieces {
+        c.wait_reply(piece.id)?
+    }
+    c.close_handle(d.handle)?
+}
+
+priv fn Client.wait_reply(mut c: Client, id: u32) -> Vec<u8> needs { Stream } fails { SftpError } {
+    loop {
+        if c.try_reply(id)? is .Some(reply) {
+            return reply.clone()
+        }
+        if Stream.read_some(mut c.rx)? == 0 {
+            fail SftpError.Transport { message: "connection closed" }
+        }
+    }
+}
+
+/// A file being written. Give it bytes with `send` while `wants_data`, and call `poll`.
+pub struct Upload {
+    priv handle: Vec<u8>
+    priv waiting: Vec<u32>
+    priv sizes: Vec<u64>
+    priv next: u64
+    priv stored: u64
+}
+
+/// Creates or replaces the remote file `path`.
+pub fn Client.upload(mut c: Client, path: str) -> Upload needs { Stream } fails { SftpError } {
+    let open = path_field(path)
+    open.push_u32_be(FXF_WRITE | FXF_CREAT | FXF_TRUNC)
+    open.push_u32_be(0)
+    Upload { handle: c.open_handle(FXP_OPEN, open.view_of())?, waiting: [], sizes: [], next: 0, stored: 0 }
+}
+
+/// Bytes the server has confirmed.
+pub fn Upload.stored(u: Upload) -> u64 { u.stored }
+
+/// Where in the file the next `send` goes.
+pub fn Upload.position(u: Upload) -> u64 { u.next }
+
+/// Whether `send` can take another piece now.
+pub fn Upload.wants_data(u: Upload) -> bool { u.waiting.len() < UP_WINDOW }
+
+/// Whether the server confirmed everything sent. After the last piece, call `finish` then.
+pub fn Upload.is_idle(u: Upload) -> bool { u.waiting.is_empty() }
+
+/// The largest piece `send` takes.
+pub const UPLOAD_PIECE: u64 = 32768
+
+/// Sends the next piece of the file, at most `UPLOAD_PIECE` bytes.
+pub fn Upload.send(mut u: Upload, mut c: Client, data: [u8]) needs { Stream } fails { SftpError } {
+    if data.len() > UPLOAD_PIECE {
+        fail SftpError.Protocol { message: "piece larger than $UPLOAD_PIECE bytes" }
+    }
+    let ask = std.bytes.Bytes.new()
+    put_string(mut ask, u.handle)
+    ask.push_u64_be(u.next)
+    put_string(mut ask, data)
+    u.waiting.push(c.send(FXP_WRITE, ask.view_of())?)
+    u.sizes.push(data.len())
+    u.next += data.len()
+}
+
+/// Takes in the confirmations that have arrived, without waiting.
+pub fn Upload.poll(mut u: Upload, mut c: Client) needs { Stream } fails { SftpError } {
+    while !u.waiting.is_empty() {
+        let .Some(reply) = c.try_reply(u.waiting[0])? else { break }
+        take(mut u.waiting, 0)?
+        u.stored += take(mut u.sizes, 0)?
+        expect_ok(reply)?
+    }
+}
+
+/// Closes the remote file, waiting for the confirmations still on their way. To cancel, call
+/// this and then remove the file.
+pub fn Upload.finish(mut u: Upload, mut c: Client) needs { Stream } fails { SftpError } {
+    while !u.waiting.is_empty() {
+        let id = take(mut u.waiting, 0)?
+        u.stored += take(mut u.sizes, 0)?
+        expect_ok(c.wait_reply(id)?)?
+    }
+    c.close_handle(u.handle)?
 }

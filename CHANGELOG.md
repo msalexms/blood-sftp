@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.0
+
+- `Client.download` and `Client.upload` move a file in steps that never wait, with several
+  requests in flight; other calls can be made in between.
+- Breaking: a `Stream` layer must implement `ready`.
+
 ## 0.2.0
 
 - `Process.ssh_with` takes your own `ssh` options (key, jump host...).

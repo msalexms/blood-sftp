@@ -43,6 +43,41 @@ priv fn exercise(root: str) needs { Stream } fails { SftpError } {
     let too_big = try { c.read_file(file, 10)?; false } catch { SftpError.Protocol { .. } => true, _ => false }
     assert too_big
 
+    // The same file in steps, with another request in the middle.
+    let copy = join(dir, "copy.bin")
+    let up = c.upload(copy)?
+    while up.position() < data.len() || !up.is_idle() {
+        while up.wants_data() && up.position() < data.len() {
+            let from = up.position()
+            up.send(mut c, data.view_range(from, std.num.min(from + 30000, data.len())))?
+        }
+        assert c.stat(sub)?.is_dir()
+        up.poll(mut c)?
+    }
+    assert up.stored() == 100000
+    up.finish(mut c)?
+    let down = c.download(copy)?
+    let got = std.bytes.Bytes.new()
+    let turns: u64 = 0
+    while !down.is_done() {
+        got.push_bytes(down.poll(mut c)?.view_of())
+        if turns < 3 {
+            assert c.list_dir(dir)?.len() == 3
+        }
+        turns += 1
+    }
+    assert down.received() == 100000
+    down.finish(mut c)?
+    assert std.bytes.eq(got.view_of(), data.view_of())
+    // Cancelling leaves the connection usable.
+    let cut = c.download(copy)?
+    let _ = cut.poll(mut c)?
+    cut.finish(mut c)?
+    let cut_up = c.upload(copy)?
+    cut_up.send(mut c, data.view_range(0, 10))?
+    cut_up.finish(mut c)?
+    assert (c.stat(copy)?.size ?? 0) == 10
+
     c.remove_tree(dir)?
     let gone = try { c.stat(dir)?; false } catch { SftpError.Status { .. } => true, _ => false }
     assert gone

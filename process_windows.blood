@@ -204,4 +204,11 @@ pub layer Stream.Process(p: Process): Stream needs { WinPipeSys } {
         into.push_bytes(chunk.view_range(0, n))
         n
     }
+    fn ready() -> bool fails { SftpError } {
+        let waiting: u32 = 0
+        if WinPipeSys.peek_named_pipe(p.stdout, .None, 0, .None, mut waiting, .None) == 0 {
+            fail SftpError.Transport { message: "connection closed: ${p.diagnostics()}" }
+        }
+        waiting > 0
+    }
 }
