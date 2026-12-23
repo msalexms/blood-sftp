@@ -151,6 +151,12 @@ pub fn Process.close(p: Process) needs { WinPipeSys } {
     let _ = WinPipeSys.close_handle(p.handle)
 }
 
+/// Like `close` without waiting: for a connection that is still being made.
+pub fn Process.abort(p: Process) needs { WinPipeSys } {
+    let _ = WinPipeSys.terminate_process(ptr(p.handle), 1)
+    p.close()
+}
+
 /// Runs OpenSSH's `sftp` subsystem on `destination` (`user@host` or a `~/.ssh/config` alias).
 /// Authentication must not need typing: use a key or `ssh-agent`.
 pub fn Process.ssh(destination: str, port: u16) -> Process needs { WinPipeSys, std.sys.Env } fails { SftpError } {

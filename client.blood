@@ -28,17 +28,29 @@ pub struct Entry {
 priv const CHUNK: u64 = 32768
 priv const MAX_EARLY: u64 = 64
 
-/// Exchanges versions with the server.
+/// Exchanges versions with the server, waiting for its answer: with `ssh` that includes
+/// connecting and authenticating.
 pub fn Client.connect() -> Client needs { Stream } fails { SftpError } {
+    let c = Client.begin()?
+    c.finish_connect()?
+    c
+}
+
+/// The first half of `connect`, which doesn't wait. Call `finish_connect` when `Stream.ready`.
+pub fn Client.begin() -> Client needs { Stream } fails { SftpError } {
     let c = Client { next_id: 1, rx: std.bytes.Bytes.new(), early: [] }
     let body = std.bytes.Bytes.new()
     body.push_u32_be(3)
     Stream.write_all(frame(FXP_INIT, body.view_of()).view_of())?
+    c
+}
+
+/// The second half of `connect`: reads the server's version. Nothing else works before it.
+pub fn Client.finish_connect(mut c: Client) needs { Stream } fails { SftpError } {
     let reply = c.read_packet()?
     if reply.len() < 5 || reply[0] != FXP_VERSION {
         fail SftpError.Protocol { message: "server did not send its version" }
     }
-    c
 }
 
 /// The next packet without its length prefix: type byte, then payload.

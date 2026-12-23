@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.0
+
+- `Client.begin`, `Client.finish_connect` and `Process.abort` connect without blocking the caller.
+
 ## 0.3.0
 
 - `Client.download` and `Client.upload` move a file in steps that never wait, with several

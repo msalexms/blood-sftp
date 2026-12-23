@@ -12,7 +12,9 @@ priv fn server_path(windows: str) -> str {
 }
 
 priv fn exercise(root: str) needs { Stream } fails { SftpError } {
-    let c = Client.connect()?
+    let c = Client.begin()?
+    while !Stream.ready()? {}
+    c.finish_connect()?
     let dir = join(root, "work")
     c.make_dir(dir)?
     // Larger than one request, so reads and writes are chunked.

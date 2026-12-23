@@ -12,7 +12,7 @@ In your `package.blood` (replace `OWNER` with the account that hosts the reposit
 
 ```blood
 deps: [
-    Dep { name: "sftp", source: .Git { url: "https://github.com/OWNER/blood-sftp", tag: "v0.3.0" }, allow_ffi: true }
+    Dep { name: "sftp", source: .Git { url: "https://github.com/OWNER/blood-sftp", tag: "v0.4.0" }, allow_ffi: true }
 ]
 ```
 
@@ -54,7 +54,7 @@ fn list_home() needs { sftp.WinPipeSys, std.sys.Env, std.sys.Stdio } fails { sft
 
 | Area | API |
 | --- | --- |
-| Session | `Client.connect`, `realpath` |
+| Session | `Client.connect`, or `Client.begin` and `finish_connect` to not wait; `realpath` |
 | Files | `read_file`, `write_file`, `stat`, `lstat`, `rename`, `remove_file` |
 | Without waiting | `Client.download` and `Client.upload`, then `poll` from your loop and `finish` |
 | Folders | `list_dir`, `make_dir`, `remove_dir`, `remove_tree`, `tree_size` |
