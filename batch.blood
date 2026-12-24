@@ -1,0 +1,739 @@
+/// Work on many files and whole folders in small steps, so a program with a window can call `step`
+/// from its loop. Nothing recurses: what is left to do is a list. Links to folders are never
+/// followed, and an item that fails is noted in `problems` while the rest goes on.
+namespace sftp
+
+pub enum Task {
+    /// On the server, into a folder. A name that is already there gets " copy" added.
+    Copy { from: str, to_dir: str },
+    /// On the server, by renaming. A name that is already there is a problem, never overwritten.
+    Move { from: str, to_dir: str },
+    /// With everything inside. Links are removed, not what they point to.
+    Remove { path: str },
+    /// Permission bits, 0o0000 to 0o7777. `recursive` also changes what is inside a folder, and then
+    /// files keep their own execute bits.
+    SetMode { path: str, mode: u32, recursive: bool },
+    /// A file or folder of the server into a local folder, under a free name. A file is called
+    /// `.part` until it is whole.
+    Download { path: str, to_dir: str },
+    /// A local file or folder into a folder of the server, under a free name.
+    Upload { path: str, to_dir: str },
+}
+
+/// How far a batch is. `found` and `total` grow while folders are read; at the end they are what
+/// `items` and `moved` are.
+pub struct Progress {
+    /// Files and folders finished, also those with a problem.
+    items: u64
+    /// Files and folders known so far.
+    found: u64
+    /// Bytes moved.
+    moved: u64
+    /// Bytes known so far.
+    total: u64
+    /// What is being done now: the last part of its path.
+    name: str
+}
+
+pub struct Batch {
+    /// What is left, the next one last.
+    priv work: Vec<Work>
+    priv active: Option<Transfer>
+    priv items: u64
+    priv found: u64
+    priv moved: u64
+    priv total: u64
+    priv name: str
+    priv failed: Vec<str>
+}
+
+@derive(Copy, Eq)
+priv enum Op { Copy, Move, Remove, SetMode, Download, Upload }
+
+@derive(Copy, Eq)
+priv enum Stage {
+    /// See what `from` is.
+    Look,
+    /// Decide what to do with it, knowing its attributes.
+    Choose,
+    /// See what a link leads to.
+    Follow,
+    /// Find where `from` really is, and then the target folder: one can't be inside the other.
+    RealFrom,
+    RealTo,
+    /// Find a name for it on the server.
+    Name,
+    /// Do it, or start it.
+    Act,
+    /// Read the folder.
+    List,
+    /// What a folder, or a copied file, still needs at the end.
+    Leave,
+}
+
+priv struct Work {
+    op: Op
+    stage: Stage = .Look
+    from: str
+    name: str
+    /// The folder where it goes, and then its whole path there.
+    dir: str = ""
+    to: str = ""
+    /// Found inside a folder of a task: in a new folder every name is free.
+    inside: bool = false
+    /// Names that are not free.
+    taken: Vec<str> = []
+    /// Where `from` really is.
+    real: str = ""
+    attrs: Attrs = Attrs {}
+    mode: u32 = 0
+    recursive: bool = false
+    /// Bytes of it in `total`.
+    counted: u64 = 0
+    /// How many problems there were when the folder was read.
+    before: u64 = 0
+}
+
+/// The file whose contents are moving. Its lists have one item or none: what is open.
+priv struct Transfer {
+    work: Work
+    source: Vec<File> = []
+    target: Vec<File> = []
+    down: Vec<Download> = []
+    up: Vec<Upload> = []
+    /// Bytes read and not written yet.
+    held: std.bytes.Bytes
+    /// Whether everything was read.
+    ended: bool = false
+    /// Where in the local file, or in both of a copy on the server, the next piece goes.
+    at: u64 = 0
+    moved: u64 = 0
+    /// The local file being written.
+    part: str = ""
+    /// Whether the file on the server is ours, to remove if this fails.
+    made: bool = false
+}
+
+/// Local files are read and written in pieces of this size, opening them each time: a handle kept
+/// in a `Batch` would leak if the batch is dropped.
+priv const LOCAL_PIECE: u64 = 1048576
+/// How much the server copies in one request.
+priv const SERVER_PIECE: u64 = 4194304
+
+pub fn Batch.new(move tasks: Vec<Task>) -> Batch {
+    let work: Vec<Work> = []
+    let i = tasks.len()
+    while i > 0 {
+        i -= 1
+        work.push(match tasks[i] {
+            .Copy { from, to_dir } => on_server(.Copy, from, to_dir),
+            .Move { from, to_dir } => on_server(.Move, from, to_dir),
+            .Remove { path } => on_server(.Remove, path, ""),
+            .SetMode { path, mode, recursive } => Work { mode, recursive, ..on_server(.SetMode, path, "") },
+            .Download { path, to_dir } => Work { dir: to_dir.clone(), ..on_server(.Download, path, "") },
+            .Upload { path, to_dir } => Work {
+                op: .Upload, from: path.clone(), dir: folder(to_dir),
+                name: std.path.file_name(path) ?? "",
+            },
+        })
+    }
+    Batch {
+        found: work.len(), work: move work, active: .None, items: 0, moved: 0, total: 0, name: "", failed: [],
+    }
+}
+
+/// An empty path is the home folder; joined to a name it would be the root.
+priv fn folder(path: str) -> str { if path.is_empty() { "." } else { path.clone() } }
+
+priv fn on_server(op: Op, path: str, to_dir: str) -> Work {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let from = folder(path[0..end].clone())
+    let start = from.len()
+    while start > 0 && from.byte(start - 1) != '/' {
+        start -= 1
+    }
+    let name = from[start..from.len()].clone()
+    if name == "." || name == ".." {
+        name = ""
+    }
+    Work { op, from, name, dir: folder(to_dir) }
+}
+
+pub fn Batch.progress(b: Batch) -> Progress {
+    let moved = b.moved
+    if b.active is .Some(t) {
+        moved += t.moved
+    }
+    // A file can grow while it is read.
+    Progress { items: b.items, found: b.found, moved, total: std.num.max(b.total, moved), name: b.name.clone() }
+}
+
+/// One line for each item that failed: its path and why.
+pub fn Batch.problems(b: Batch) -> [str] { b.failed.view_of() }
+
+/// Does one small piece of work and says whether all of it is finished. It waits for at most one
+/// short answer of the server, and never for the contents of a file: then it may find nothing to
+/// do yet. Fails only when the connection is lost; call `cancel` then, to remove a partial file.
+pub fn Batch.step(mut b: Batch, mut c: Client) -> bool needs { Stream, std.sys.Fs } fails { SftpError } {
+    let from: str = ""
+    let counted: u64 = 0
+    try {
+        if b.active.take() is .Some(moving) {
+            let t = moving
+            from = t.work.from.clone()
+            counted = t.work.counted
+            let over = try { t.advance(mut c)? } catch { e => { b.active = .Some(t); fail e } }
+            if over { b.settle(t) } else { b.active = .Some(t) }
+        } else if !b.work.is_empty() {
+            let last = b.work.len() - 1
+            let w = take(mut b.work, last)?
+            from = w.from.clone()
+            counted = w.counted
+            b.name = w.name.clone()
+            b.run(mut c, move w)?
+        }
+    } catch {
+        SftpError.Status { message, .. } => {
+            if b.active.take() is .Some(moving) {
+                let t = moving
+                t.abort(mut c)
+                b.moved += t.moved
+                b.total += t.moved
+            }
+            b.total = b.total.saturating_sub(counted)
+            b.problem(from, message)
+        },
+        e => fail e,
+    }
+    b.work.is_empty() && b.active.is_none()
+}
+
+/// Stops: closes what is open and removes the file that was half written, here or on the server.
+/// It waits for the few answers still on their way. What was finished stays.
+pub fn Batch.cancel(mut b: Batch, mut c: Client) needs { Stream, std.sys.Fs } {
+    if b.active.take() is .Some(moving) {
+        let t = moving
+        t.abort(mut c)
+        b.moved += t.moved
+    }
+    b.work.clear()
+}
+
+/// Notes a failure and counts the item as finished.
+priv fn Batch.problem(mut b: Batch, path: str, message: str) {
+    let line = std.bytes.of_str("$path: $message")
+    // Names and messages come from the server: they can't break the line or reach a terminal.
+    let clean = std.bytes.Bytes.new()
+    for x in line {
+        clean.push_byte(if x < 32 || x == 127 { ' ' } else { x })
+    }
+    b.failed.push(std.text.from_utf8_lossy(clean.view_of()))
+    b.items += 1
+}
+
+/// Why an item can't be done, told as the server would.
+priv fn refused(message: str) -> SftpError { SftpError.Status { code: FX_FAILURE, message: message.clone() } }
+
+/// A local failure. Its path is told when it isn't the item's own.
+priv fn local_error(e: std.sys.IoError, from: str) -> SftpError {
+    refused(if e.path.is_empty() || e.path == from { e.kind.message() } else { "$e" })
+}
+
+/// The same failure, saying that it was about the target.
+priv fn about(e: SftpError, to: str) -> SftpError {
+    match e {
+        .Status { code, message } => SftpError.Status { code, message: "$to: $message" },
+        .Protocol { message } => SftpError.Protocol { message: message.clone() },
+        .Transport { message } => SftpError.Transport { message: message.clone() },
+    }
+}
+
+priv fn Batch.again(mut b: Batch, move w: Work, stage: Stage) {
+    w.stage = stage
+    b.work.push(move w)
+}
+
+priv fn Batch.run(mut b: Batch, mut c: Client, move w: Work) needs { Stream, std.sys.Fs } fails { SftpError } {
+    match w.stage {
+        .Look => {
+            if w.op == .SetMode {
+                if w.mode > 0o7777 {
+                    fail refused("not a mode")
+                }
+            } else if w.name.is_empty() {
+                fail refused("this path does not end in a name")
+            }
+            w.attrs = if w.op == .Upload { local_attrs(w.from)? } else { c.lstat(w.from)? }
+            b.again(move w, .Choose)
+        },
+        .Choose => b.choose(move w)?,
+        .Follow => {
+            w.attrs = c.stat(w.from)?
+            if w.attrs.is_dir() {
+                fail refused("a link to a folder, which is not followed")
+            }
+            b.again(move w, .Choose)
+        },
+        .RealFrom => {
+            let up: str = if w.from.contains("/") { parent(w.from) } else { "." }
+            w.real = join(c.realpath(up)?, w.name)
+            b.again(move w, .RealTo)
+        },
+        .RealTo => {
+            let to = try { c.realpath(w.dir)? } catch { e => fail about(e, w.dir) }
+            if to == w.real || to.starts_with(join(w.real, "")) {
+                fail refused("a folder can't go inside itself")
+            }
+            b.again(move w, .Name)
+        },
+        .Name => {
+            let name = if w.op == .Move { w.name.clone() } else { unique_name(w.taken, w.name) }
+            w.to = join(w.dir, name)
+            let free: bool = try { c.lstat(w.to)?; false } catch {
+                SftpError.Status { code, message } => {
+                    if code != FX_NO_SUCH_FILE {
+                        fail SftpError.Status { code, message: "${w.to}: $message" }
+                    }
+                    true
+                },
+                e => fail e,
+            }
+            if free {
+                b.again(move w, .Act)
+            } else if w.op == .Move {
+                fail refused("${w.to} already exists")
+            } else {
+                w.taken.push(name)
+                b.again(move w, .Name)
+            }
+        },
+        .Act => b.act(mut c, move w)?,
+        .List => b.list(mut c, move w)?,
+        .Leave => b.leave(mut c, move w)?,
+    }
+}
+
+/// The type bits of a file, 0 when the server doesn't say.
+priv fn type_of(a: Attrs) -> u32 { (a.permissions ?? 0) & 0xF000 }
+
+/// Knows what the item is, and decides what comes next. It asks nothing.
+priv fn Batch.choose(mut b: Batch, move w: Work) fails { SftpError } {
+    let dir = w.attrs.is_dir()
+    if w.op == .Remove {
+        b.again(move w, if dir { .List } else { .Act })
+        return
+    }
+    if w.op == .SetMode {
+        if w.attrs.is_symlink() {
+            fail refused("a link has no mode of its own")
+        }
+        // A folder that its owner won't be able to go through changes after what is inside.
+        let later = dir && w.recursive && (w.mode & 0o700) != 0o700
+        b.again(move w, if later { .List } else { .Act })
+        return
+    }
+    if w.op == .Move {
+        b.again(move w, if dir { .RealFrom } else { .Name })
+        return
+    }
+    if w.op == .Download && !is_safe_local_name(w.name) {
+        fail refused("not a name for a local file")
+    }
+    if w.op == .Upload && !is_safe_name(w.name) {
+        fail refused("not a name for a file on the server")
+    }
+    if w.attrs.is_symlink() {
+        b.again(move w, .Follow)
+        return
+    }
+    if !dir {
+        // Reading a pipe or a device could wait forever.
+        if type_of(w.attrs) != 0x8000 && type_of(w.attrs) != 0 {
+            fail refused("not a file or a folder")
+        }
+        w.counted = w.attrs.size ?? 0
+        b.total += w.counted
+    }
+    if w.op == .Download {
+        b.again(move w, .Act)
+        return
+    }
+    if w.inside {
+        w.to = join(w.dir, w.name)
+        b.again(move w, .Act)
+        return
+    }
+    let next: Stage = if dir && w.op == .Copy { .RealFrom } else { .Name }
+    b.again(move w, next)
+}
+
+priv fn Batch.act(mut b: Batch, mut c: Client, move w: Work) needs { Stream, std.sys.Fs } fails { SftpError } {
+    let dir = w.attrs.is_dir()
+    match w.op {
+        .Move => {
+            try { c.rename(w.from, w.to)? } catch { e => fail about(e, w.to) }
+            b.items += 1
+        },
+        .Remove => {
+            c.remove_file(w.from)?
+            b.items += 1
+        },
+        .SetMode => {
+            c.set_attrs(w.from, Attrs { permissions: .Some(new_mode(w)) })?
+            if dir && w.recursive { b.again(move w, .List) } else { b.items += 1 }
+        },
+        .Download => {
+            if dir {
+                w.to = try { new_local_dir(w.dir, w.name)? } catch { e => fail local_error(e, w.from) }
+                b.again(move w, .List)
+            } else {
+                b.active = .Some(Transfer { down: [c.download(w.from)?], held: std.bytes.Bytes.new(), work: move w })
+            }
+        },
+        .Copy | .Upload => {
+            if dir {
+                let attrs = Attrs {}
+                if w.attrs.permissions is .Some(mode) {
+                    // Its owner has to be able to fill it; `leave` gives it the rest.
+                    if w.op == .Copy { attrs.permissions = .Some((mode & 0o777) | 0o700) }
+                }
+                try { c.make_dir_with(w.to, attrs)? } catch { e => fail about(e, w.to) }
+                b.again(move w, .List)
+            } else if w.op == .Upload {
+                // Read first, so that a file that can't be read leaves nothing on the server.
+                let t = Transfer { held: std.bytes.Bytes.new(), work: move w }
+                t.read_local()?
+                t.up.push(open_new(mut c, t.work.to, Attrs {})?)
+                t.made = true
+                b.active = .Some(t)
+            } else if c.supports("copy-data", "1") {
+                b.active = .Some(Transfer { source: [c.open(w.from, FXF_READ, Attrs {})?], held: std.bytes.Bytes.new(), work: move w })
+            } else {
+                b.active = .Some(Transfer { down: [c.download(w.from)?], held: std.bytes.Bytes.new(), work: move w })
+            }
+        },
+    }
+}
+
+/// The mode an item gets: inside a recursive change, files keep their own execute bits.
+priv fn new_mode(w: Work) -> u32 {
+    if w.recursive && !w.attrs.is_dir() {
+        (w.mode & 0o7666) | ((w.attrs.permissions ?? 0) & 0o111)
+    } else {
+        w.mode
+    }
+}
+
+/// Reads a folder: what is inside comes next, and then the folder's `Leave`.
+priv fn Batch.list(mut b: Batch, mut c: Client, move w: Work) needs { Stream, std.sys.Fs } fails { SftpError } {
+    let inside: Vec<Work> = []
+    let unnamed: u64 = 0
+    if w.op == .Upload {
+        let all = try { std.sys.Fs.list_lossless(w.from)? } catch { e => fail local_error(e, w.from) }
+        unnamed = all.invalid.len()
+        for e in all.entries {
+            inside.push(Work {
+                op: w.op, from: std.path.join(w.from, e.name), name: e.name.clone(), dir: w.to.clone(), inside: true,
+            })
+        }
+    } else {
+        for e in c.list_dir(w.from)? {
+            if w.op == .SetMode && e.attrs.is_symlink() {
+                continue
+            }
+            inside.push(Work {
+                op: w.op, from: e.path.clone(), name: e.name.clone(), dir: w.to.clone(), inside: true,
+                stage: if e.attrs.permissions.is_some() { .Choose } else { .Look },
+                attrs: e.attrs.clone(), mode: w.mode, recursive: w.recursive,
+            })
+        }
+    }
+    b.found += inside.len() + unnamed
+    w.before = b.failed.len()
+    for _ in 0..unnamed {
+        b.problem(w.from, "a file inside has a name that is not UTF-8")
+    }
+    b.again(move w, .Leave)
+    while !inside.is_empty() {
+        let last = inside.len() - 1
+        b.work.push(take(mut inside, last)?)
+    }
+}
+
+priv fn Batch.leave(mut b: Batch, mut c: Client, move w: Work) needs { Stream } fails { SftpError } {
+    if w.op == .Remove {
+        // With something left inside it can't go, and that is already told.
+        if b.failed.len() == w.before {
+            c.remove_dir(w.from)?
+        }
+    } else if w.op == .SetMode {
+        if (w.mode & 0o700) != 0o700 {
+            c.set_attrs(w.from, Attrs { permissions: .Some(w.mode) })?
+        }
+    } else if w.op == .Copy {
+        if w.attrs.permissions is .Some(mode) {
+            let kept = Attrs { permissions: .Some(mode & (if w.attrs.is_dir() { 0o7777 } else { 0o777 })) }
+            try { c.set_attrs(w.to, kept)? } catch { e => fail about(e, "copied, but not its permissions") }
+        }
+    }
+    b.items += 1
+}
+
+/// A transfer ended well: its bytes are the ones that moved, whatever was expected.
+priv fn Batch.settle(mut b: Batch, move t: Transfer) {
+    b.moved += t.moved
+    b.total = b.total.saturating_sub(t.work.counted) + t.moved
+    if t.work.op == .Copy {
+        t.work.counted = 0
+        b.again(t.work.clone(), .Leave)
+    } else {
+        b.items += 1
+    }
+}
+
+/// Moves what can move now. True when the file is whole and closed.
+priv fn Transfer.advance(mut t: Transfer, mut c: Client) -> bool needs { Stream, std.sys.Fs } fails { SftpError } {
+    match t.work.op {
+        .Download => t.to_local(mut c)?,
+        .Upload => t.to_server(mut c)?,
+        _ => t.on_server(mut c)?,
+    }
+}
+
+priv fn Transfer.to_local(mut t: Transfer, mut c: Client) -> bool needs { Stream, std.sys.Fs } fails { SftpError } {
+    let from = t.work.from.clone()
+    if t.part.is_empty() {
+        t.part = try { new_part(t.work.dir, t.work.name)? } catch { e => fail local_error(e, from) }
+    }
+    let got = t.down[0].poll(mut c)?
+    t.held.push_bytes(got.view_of())
+    t.moved += got.len()
+    let over = t.down[0].is_done()
+    if t.held.len() >= LOCAL_PIECE || (over && t.held.len() > 0) {
+        try { write_piece(t.part, t.at, t.held.view_of())? } catch { e => fail local_error(e, from) }
+        t.at += t.held.len()
+        t.held.clear()
+    }
+    if over {
+        take(mut t.down, 0)?.finish(mut c)?
+        try {
+            std.sys.Fs.rename(t.part, free_path(t.work.dir, t.work.name)?)?
+        } catch { e => fail local_error(e, from) }
+    }
+    over
+}
+
+/// Fills `held` from the local file.
+priv fn Transfer.read_local(mut t: Transfer) needs { std.sys.Fs } fails { SftpError } {
+    let got = try { read_piece(t.work.from, t.at)? } catch { e => fail local_error(e, t.work.from) }
+    t.at += got.len()
+    t.ended = got.len() < LOCAL_PIECE
+    t.held.push_bytes(got.view_of())
+}
+
+priv fn Transfer.to_server(mut t: Transfer, mut c: Client) -> bool needs { Stream, std.sys.Fs } fails { SftpError } {
+    if t.held.is_empty() && !t.ended {
+        t.read_local()?
+    }
+    t.send_held(mut c)?
+    if !t.ended || !t.held.is_empty() || !t.up[0].is_idle() {
+        return false
+    }
+    let up = take(mut t.up, 0)?
+    up.finish(mut c)?
+    true
+}
+
+/// Sends what is held while there is room, and takes in what the server confirmed.
+priv fn Transfer.send_held(mut t: Transfer, mut c: Client) needs { Stream } fails { SftpError } {
+    t.up[0].poll(mut c)?
+    t.moved = t.up[0].stored()
+    // Pieces go whole while there is more to come.
+    let sent: u64 = 0
+    while t.up[0].wants_data() {
+        let n = std.num.min(t.held.len() - sent, UPLOAD_PIECE)
+        if n == 0 || (n < UPLOAD_PIECE && !t.ended) {
+            break
+        }
+        t.up[0].send(mut c, t.held.view_range(sent, sent + n))?
+        sent += n
+    }
+    t.held.consume(sent)
+}
+
+priv fn Transfer.on_server(mut t: Transfer, mut c: Client) -> bool needs { Stream } fails { SftpError } {
+    if !t.made {
+        // Never open to more people than the original.
+        let attrs = Attrs {}
+        if t.work.attrs.permissions is .Some(mode) {
+            attrs.permissions = .Some(mode & 0o777)
+        }
+        if t.source.is_empty() {
+            t.up.push(open_new(mut c, t.work.to, attrs)?)
+        } else {
+            let file = try { c.open(t.work.to, FXF_WRITE | FXF_CREAT | FXF_EXCL, attrs)? } catch { e => fail about(e, t.work.to) }
+            t.target.push(file)
+        }
+        t.made = true
+        return false
+    }
+    if t.target.is_empty() && t.up.is_empty() {
+        // Copied by the server: only its original is still open.
+        c.close_file(take(mut t.source, 0)?)?
+        return true
+    }
+    if !t.target.is_empty() {
+        t.copy_there(mut c)?
+        return false
+    }
+    // Through here. The original stays open until everything in it was sent.
+    if !t.down.is_empty() {
+        if t.held.len() < 8 * UPLOAD_PIECE {
+            t.held.push_bytes(t.down[0].poll(mut c)?.view_of())
+            t.ended = t.down[0].is_done()
+        }
+        t.send_held(mut c)?
+        if t.ended && t.held.is_empty() && t.up[0].is_idle() {
+            take(mut t.down, 0)?.finish(mut c)?
+        }
+        return false
+    }
+    let up = take(mut t.up, 0)?
+    up.finish(mut c)?
+    true
+}
+
+/// One piece copied by the server, or the copy closed.
+priv fn Transfer.copy_there(mut t: Transfer, mut c: Client) needs { Stream } fails { SftpError } {
+    if t.ended {
+        c.close_file(take(mut t.target, 0)?)?
+        return
+    }
+    let left = t.work.counted.saturating_sub(t.at)
+    // The last piece goes to the end of the file, wherever it is now.
+    let last = left <= SERVER_PIECE
+    let len = if last { 0 } else { SERVER_PIECE }
+    t.ended = try { c.copy_data(t.source[0], t.at, len, t.target[0], t.at)?; last } catch {
+        SftpError.Status { code, message } => {
+            if code != FX_EOF {
+                fail SftpError.Status { code, message }
+            }
+            // The file was cut meanwhile.
+            true
+        },
+        e => fail e,
+    }
+    t.at += len
+    t.moved += if last { left } else { len }
+}
+
+/// Closes and removes what this transfer opened and made. Whatever fails here comes after the
+/// failure worth telling.
+priv fn Transfer.abort(mut t: Transfer, mut c: Client) needs { Stream, std.sys.Fs } {
+    // The local file first: a connection that hangs must not keep it.
+    if !t.part.is_empty() {
+        try { std.sys.Fs.remove(t.part)? } catch { _ => {} }
+    }
+    for d in t.down {
+        try { d.finish(mut c)? } catch { _ => {} }
+    }
+    for u in mut t.up {
+        try { u.finish(mut c)? } catch { _ => {} }
+    }
+    for f in t.source {
+        try { c.close_file(f)? } catch { _ => {} }
+    }
+    for f in t.target {
+        try { c.close_file(f)? } catch { _ => {} }
+    }
+    if t.made {
+        try { c.remove_file(t.work.to)? } catch { _ => {} }
+    }
+}
+
+/// Opens a file for an upload that must not exist yet.
+priv fn open_new(mut c: Client, path: str, attrs: Attrs) -> Upload needs { Stream } fails { SftpError } {
+    try { c.upload_with(path, FXF_CREAT | FXF_EXCL, attrs)? } catch { e => fail about(e, path) }
+}
+
+// Local files.
+
+/// What a local path is, as the server would tell it. A link counts as the file it leads to.
+priv fn local_attrs(path: str) -> Attrs needs { std.sys.Fs } fails { SftpError } {
+    let st = try { std.sys.Fs.lstat(path)? } catch { e => fail local_error(e, path) }
+    if st.kind is .Symlink {
+        st = try { std.sys.Fs.lstat(std.sys.Fs.resolve(path)?)? } catch { e => fail local_error(e, path) }
+        if st.kind is .Dir {
+            fail refused("a link to a folder, which is not followed")
+        }
+    }
+    let kind: u32 = match st.kind {
+        .File => 0x8000,
+        .Dir => 0x4000,
+        _ => fail refused("not a file or a folder"),
+    }
+    Attrs { size: .Some(st.len), permissions: .Some(kind) }
+}
+
+/// `name` in `dir`, or the first of its copies that isn't taken. Asking for each name also finds
+/// those that only differ in their case, where the system doesn't tell them apart.
+priv fn free_path(dir: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let taken: Vec<str> = []
+    loop {
+        let candidate = unique_name(taken, name)
+        let path = std.path.join(dir, candidate)
+        let free: bool = try { std.sys.Fs.lstat(path)?; false } catch {
+            e => { if !(e.kind is .NotFound) { fail e }; true },
+        }
+        if free {
+            return path
+        }
+        taken.push(candidate)
+    }
+}
+
+priv fn new_local_dir(dir: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = free_path(dir, name)?
+    std.sys.Fs.create_dir(path)?
+    path
+}
+
+priv fn new_part(dir: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = free_path(dir, "$name.part")?
+    std.sys.Fs.close(std.sys.Fs.open(path, .CreateNew)?)?
+    path
+}
+
+/// Writes at `at` in a file that must still be there.
+priv fn write_piece(path: str, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .WriteOnlyNoFollow)?
+    let done: u64 = 0
+    let trouble: Option<std.sys.IoError> = try {
+        while done < bytes.len() {
+            done += std.sys.Fs.write_at(fd, at + done, bytes[done..bytes.len()])?
+        }
+        .None
+    } catch { e => .Some(e.with_path(path)) }
+    if trouble is .Some(e) {
+        std.sys.close_quiet(move fd)
+        fail e
+    }
+    // Some disks only tell here that they are full.
+    std.sys.Fs.close(move fd)?
+}
+
+/// The next `LOCAL_PIECE` bytes of a file, fewer only at its end.
+priv fn read_piece(path: str, at: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.close_quiet(move fd)
+    while out.len() < LOCAL_PIECE {
+        if std.sys.Fs.read_at(fd, at + out.len(), LOCAL_PIECE - out.len(), mut out)? == 0 {
+            break
+        }
+    }
+    out
+}

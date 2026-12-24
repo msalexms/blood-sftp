@@ -549,6 +549,20 @@ pub fn Client.sync(mut c: Client, file: File) needs { Stream } fails { SftpError
     let _ = c.extended("fsync@openssh.com", b.view_of())?
 }
 
+/// Copies `len` bytes between two open files without them leaving the server (`copy-data`), up to
+/// the end of `from` when `len` is 0. It waits until they are copied, so a large file is better
+/// copied in pieces. Fails with status 1 when `from` ends before `len`: what it had is copied.
+pub fn Client.copy_data(mut c: Client, from: File, from_at: u64, len: u64, to: File, to_at: u64) needs { Stream } fails { SftpError } {
+    c.known("copy-data", "1")?
+    let b = std.bytes.Bytes.new()
+    put_string(mut b, from.handle)
+    b.push_u64_be(from_at)
+    b.push_u64_be(len)
+    put_string(mut b, to.handle)
+    b.push_u64_be(to_at)
+    let _ = c.extended("copy-data", b.view_of())?
+}
+
 /// Bytes of a file system.
 @derive(Copy)
 pub struct Space {
@@ -687,9 +701,14 @@ pub struct Upload {
 
 /// Creates or replaces the remote file `path`.
 pub fn Client.upload(mut c: Client, path: str) -> Upload needs { Stream } fails { SftpError } {
+    c.upload_with(path, FXF_CREAT | FXF_TRUNC, Attrs {})?
+}
+
+/// Like `upload`, with these `FXF_` flags beside `FXF_WRITE`. `attrs` are for a file that is created.
+pub fn Client.upload_with(mut c: Client, path: str, flags: u32, attrs: Attrs) -> Upload needs { Stream } fails { SftpError } {
     let open = path_field(path)
-    open.push_u32_be(FXF_WRITE | FXF_CREAT | FXF_TRUNC)
-    open.push_u32_be(0)
+    open.push_u32_be(FXF_WRITE | flags)
+    put_attrs(mut open, attrs)
     Upload { handle: c.open_handle(FXP_OPEN, open.view_of())?, waiting: [], sizes: [], next: 0, stored: 0 }
 }
 

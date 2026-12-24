@@ -126,6 +126,60 @@ priv fn exercise(root: str) needs { Stream } fails { SftpError } {
     c.remove_dir(root)?
 }
 
+/// The same batch with the server's own copies and without them. `local` is `root` as this system
+/// names it.
+priv fn exercise_batch(root: str, local: str, by_server: bool) needs { Stream, std.sys.Fs } fails { SftpError, std.sys.IoError } {
+    let c = Client.connect()?
+    assert c.supports("copy-data", "1") == by_server
+    let data = std.bytes.Bytes.new()
+    for i in 0..5000000u64 {
+        data.push_byte((i % 251).to_u8())
+    }
+    let here = std.path.join(local, "here")
+    let tree = std.path.join(here, "tree")
+    std.sys.Fs.make_dir_all(std.path.join(tree, "sub"))?
+    std.sys.Fs.write(std.path.join(std.path.join(tree, "sub"), "big"), data.view_of().to_vec())?
+    std.sys.Fs.write(std.path.join(tree, "none"), [])?
+    c.make_dir(join(root, "there"))?
+    c.make_dir(join(root, "last"))?
+    let there = join(root, "there")
+    let b = Batch.new([
+        Task.Upload { path: tree, to_dir: there.clone() },
+        Task.Copy { from: join(there, "tree"), to_dir: there.clone() },
+        Task.Copy { from: join(there, "tree"), to_dir: join(there, "tree/sub") },
+        Task.Move { from: join(there, "tree copy"), to_dir: join(root, "last") },
+        Task.Move { from: join(there, "tree"), to_dir: join(there, "tree/sub") },
+        Task.SetMode { path: join(root, "last"), mode: 0o755, recursive: true },
+        Task.Download { path: join(root, "last/tree copy"), to_dir: here.clone() },
+        Task.Remove { path: there },
+    ])
+    while !b.step(mut c)? {}
+    assert b.problems().len() == 2
+    for line in b.problems() { assert line.ends_with("tree: a folder can't go inside itself") }
+    let p = b.progress()
+    assert p.items == p.found && p.moved == p.total && p.total == 15000000
+    let back = std.path.join(here, "tree copy")
+    assert std.bytes.eq(std.sys.Fs.read(std.path.join(std.path.join(back, "sub"), "big"))?, data.view_of())
+    assert std.sys.Fs.list(back)?.len() == 2 && std.sys.Fs.list(here)?.len() == 2
+    let left = c.list_dir(root)?
+    assert left.len() == 2
+}
+
+test "a batch with a real sftp-server" {
+    provide { WinPipeSys, std.sys.SystemEnv, std.sys.SystemFs } {
+        if std.sys.Fs.exists(SERVER)? {
+            for by_server in [true, false] {
+                let dir = std.r#test.TempDir.with_prefix("sftp-batch")?
+                defer dir.close_quiet()
+                let args: Vec<str> = if by_server { [] } else { ["-P", "copy-data"] }
+                let server = Process.spawn(SERVER, args)?
+                provide { Stream.Process(server) } { exercise_batch(server_path(dir.path()), dir.path(), by_server)? }
+                server.close()
+            }
+        }
+    }
+}
+
 test "talks to a real sftp-server" {
     provide { WinPipeSys, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
         if std.sys.Fs.exists(SERVER)? {

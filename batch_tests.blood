@@ -1,0 +1,762 @@
+/// Batches against a small SFTP server in memory, which works on every system.
+namespace sftp
+
+priv struct Node {
+    path: str
+    /// As POSIX `st_mode`: type and permissions.
+    mode: u32
+    data: Vec<u8> = []
+    link: str = ""
+}
+
+priv struct Opened {
+    path: str
+    open: bool = true
+    /// Entries of a folder already given.
+    given: u64 = 0
+}
+
+/// The server: files, open handles and answers on their way.
+priv struct Peer {
+    nodes: Vec<Node>
+    handles: Vec<Opened> = []
+    out: std.bytes.Bytes
+    copy_data: bool
+    /// Listings come without attributes.
+    bare: bool = false
+    /// Paths that can't be opened or removed.
+    denied: Vec<str> = []
+    /// A file that only takes its first piece.
+    full: str = ""
+    /// Nothing is ever ready, so what waits is counted.
+    quiet: bool = false
+    waits: u64 = 0
+    copied: u64 = 0
+    /// Hangs up after so many requests, when not 0.
+    hangs_up: u64 = 0
+    asked: u64 = 0
+}
+
+priv service Disk {
+    fn change(f: |mut Peer| -> ())
+    fn node(path: str) -> Option<Node>
+    fn open_handles() -> u64
+    fn waits() -> u64
+    fn copied() -> u64
+}
+
+priv fn new_peer(copy_data: bool) -> std.sync.Shared<std.sync.Mutex<Peer>> {
+    std.sync.Shared.new_mutex<Peer>(Peer {
+        nodes: [Node { path: "/", mode: 0x41ED }, Node { path: "/home", mode: 0x41ED }], out: std.bytes.Bytes.new(), copy_data,
+    })
+}
+
+priv layer Stream.Memory(copy_data: bool): Stream, Disk {
+    let state: std.sync.Shared<std.sync.Mutex<Peer>> = new_peer(copy_data)
+
+    fn write_all(bytes: [u8]) fails { SftpError } {
+        std.sync.Shared.with_mutex<Peer, Result<(), SftpError>>(state, |mut p: Peer| -> Result<(), SftpError> {
+            try { .Ok(p.answer(bytes)?) } catch { e => .Err(e) }
+        })?
+    }
+    fn read_some(mut into: std.bytes.Bytes) -> u64 fails { SftpError } {
+        std.sync.Shared.with_mutex<Peer, u64>(state, |mut p: Peer| -> u64 {
+            if p.quiet { p.waits += 1 }
+            let n = p.out.len()
+            into.push_bytes(p.out.view_of())
+            p.out.clear()
+            n
+        })
+    }
+    fn ready() -> bool fails { SftpError } {
+        std.sync.Shared.with_mutex<Peer, bool>(state, |mut p: Peer| -> bool { !p.quiet && !p.out.is_empty() })
+    }
+    fn change(f: |mut Peer| -> ()) { std.sync.Shared.with_mutex<Peer, ()>(state, f) }
+    fn node(path: str) -> Option<Node> {
+        std.sync.Shared.with_mutex<Peer, Option<Node>>(state, |mut p: Peer| -> Option<Node> {
+            for n in p.nodes {
+                if n.path == path { return .Some(n.clone()) }
+            }
+            .None
+        })
+    }
+    fn open_handles() -> u64 {
+        std.sync.Shared.with_mutex<Peer, u64>(state, |mut p: Peer| -> u64 {
+            let n: u64 = 0
+            for h in p.handles {
+                if h.open { n += 1 }
+            }
+            n
+        })
+    }
+    fn waits() -> u64 { std.sync.Shared.with_mutex<Peer, u64>(state, |mut p: Peer| -> u64 { p.waits }) }
+    fn copied() -> u64 { std.sync.Shared.with_mutex<Peer, u64>(state, |mut p: Peer| -> u64 { p.copied }) }
+}
+
+/// Where `path` is among the nodes; their number when it isn't.
+priv fn Peer.find(p: Peer, path: str) -> u64 {
+    for i in 0..p.nodes.len() {
+        if p.nodes[i].path == path { return i }
+    }
+    p.nodes.len()
+}
+
+/// `path` with its links resolved, in all of its parts.
+priv fn Peer.follow(p: Peer, path: str) -> str {
+    let at: str = ""
+    for part in path.split("/") {
+        if part.is_empty() || part == "." { continue }
+        at = "$at/$part"
+        let i = p.find(at)
+        if i < p.nodes.len() && !p.nodes[i].link.is_empty() {
+            at = p.nodes[i].link.clone()
+        }
+    }
+    if at.is_empty() { "/" } else { at }
+}
+
+/// The same, leaving a link in the last part as it is.
+priv fn Peer.entry(p: Peer, path: str) -> str {
+    if path == "/" { return "/" }
+    join(p.follow(parent(path)), last_part(path))
+}
+
+priv fn last_part(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+priv fn Peer.denies(p: Peer, path: str) -> bool {
+    for d in p.denied {
+        if d == path { return true }
+    }
+    false
+}
+
+priv fn Peer.children(p: Peer, dir: str) -> Vec<Node> {
+    let out: Vec<Node> = []
+    for n in p.nodes {
+        if n.path != "/" && parent(n.path) == dir { out.push(n.clone()) }
+    }
+    out
+}
+
+priv fn Peer.say(mut p: Peer, id: u32, code: u32) { p.out.push_bytes(status(id, code)) }
+
+priv fn Peer.give_handle(mut p: Peer, id: u32, path: str) {
+    p.out.push_bytes(text(FXP_HANDLE, id, "${p.handles.len()}"))
+    p.handles.push(Opened { path: path.clone() })
+}
+
+/// The open handle that comes next in a request.
+priv fn Peer.handle(p: Peer, asked: [u8], mut at: u64) -> u64 fails { SftpError } {
+    let i = std.num.parse_u64(get_string(asked, mut at)?) ?? 1000000
+    if i >= p.handles.len() || !p.handles[i].open {
+        fail SftpError.Protocol { message: "a handle that isn't open" }
+    }
+    i
+}
+
+priv fn Peer.answer(mut p: Peer, asked: [u8]) fails { SftpError } {
+    let kind = asked[4]
+    p.asked += 1
+    if p.hangs_up > 0 && p.asked >= p.hangs_up { return }
+    if kind == FXP_INIT {
+        p.out.push_bytes(if p.copy_data { announces(["copy-data"]) } else { version(3) })
+        return
+    }
+    let at: u64 = 5
+    let id = get_u32(asked, mut at)?
+    if kind == FXP_CLOSE {
+        let h = p.handle(asked, mut at)?
+        p.handles[h].open = false
+        p.say(id, 0)
+        return
+    }
+    if kind == FXP_READ {
+        let h = p.handle(asked, mut at)?
+        let from = get_u64(asked, mut at)?
+        let len = get_u32(asked, mut at)?.to_u64()
+        let node = p.nodes[p.find(p.handles[h].path)].clone()
+        if from >= node.data.len() {
+            p.say(id, FX_EOF)
+            return
+        }
+        let b = std.bytes.Bytes.new()
+        put_string(mut b, node.data[from..std.num.min(from + len, node.data.len())])
+        p.out.push_bytes(packet(FXP_DATA, id, b))
+        return
+    }
+    if kind == FXP_WRITE {
+        let h = p.handle(asked, mut at)?
+        let to = get_u64(asked, mut at)?
+        let data = get_bytes(asked, mut at)?
+        let path = p.handles[h].path.clone()
+        if to > 0 && p.full == path {
+            p.say(id, FX_FAILURE)
+            return
+        }
+        p.write(path, to, data)
+        p.say(id, 0)
+        return
+    }
+    if kind == FXP_READDIR {
+        let h = p.handle(asked, mut at)?
+        let all = p.children(p.handles[h].path)
+        let given = p.handles[h].given
+        if given >= all.len() {
+            p.say(id, FX_EOF)
+            return
+        }
+        // Two at a time.
+        let end = std.num.min(given + 2, all.len())
+        let b = number((end - given).to_u32())
+        for i in given..end {
+            put_string(mut b, std.bytes.of_str(last_part(all[i].path)))
+            put_string(mut b, [])
+            put_attrs(mut b, if p.bare { Attrs {} } else { attrs_of(all[i]) })
+        }
+        p.handles[h].given = end
+        p.out.push_bytes(packet(FXP_NAME, id, b))
+        return
+    }
+    if kind == FXP_EXTENDED {
+        assert get_string(asked, mut at)? == "copy-data"
+        let from = p.handle(asked, mut at)?
+        let from_at = get_u64(asked, mut at)?
+        let len = get_u64(asked, mut at)?
+        let to = p.handle(asked, mut at)?
+        let to_at = get_u64(asked, mut at)?
+        let data = p.nodes[p.find(p.handles[from].path)].data.clone()
+        let end = if len == 0 { data.len() } else { std.num.min(from_at + len, data.len()) }
+        let target = p.handles[to].path.clone()
+        if from_at < end { p.write(target, to_at, data[from_at..end]) }
+        p.copied += 1
+        p.say(id, if len > 0 && end < from_at + len { FX_EOF } else { 0 })
+        return
+    }
+    let path = get_string(asked, mut at)?
+    let here = p.entry(path)
+    let there = p.follow(path)
+    if kind == FXP_REALPATH {
+        p.out.push_bytes(names(id, [there]))
+        return
+    }
+    if kind == FXP_MKDIR {
+        let mode = get_attrs(asked, mut at)?.permissions ?? 0o777
+        let ok = p.find(here) == p.nodes.len() && p.find(parent(here)) < p.nodes.len()
+        if ok { p.nodes.push(Node { path: here, mode: 0x4000 | (mode & 0o755) }) }
+        p.say(id, if ok { 0 } else { FX_FAILURE })
+        return
+    }
+    if kind == FXP_OPEN {
+        let flags = get_u32(asked, mut at)?
+        let mode = get_attrs(asked, mut at)?.permissions ?? 0o666
+        if (flags & FXF_READ) != 0 && p.denies(there) {
+            p.say(id, 3)
+            return
+        }
+        let i = p.find(there)
+        if i == p.nodes.len() {
+            if (flags & FXF_CREAT) == 0 || p.find(parent(there)) == p.nodes.len() {
+                p.say(id, FX_NO_SUCH_FILE)
+                return
+            }
+            p.nodes.push(Node { path: there.clone(), mode: 0x8000 | (mode & 0o755) })
+        } else if (flags & FXF_EXCL) != 0 {
+            p.say(id, FX_FAILURE)
+            return
+        }
+        p.give_handle(id, there)
+        return
+    }
+    let i = p.find(if kind == FXP_STAT || kind == FXP_SETSTAT || kind == FXP_OPENDIR { there } else { here })
+    if i == p.nodes.len() {
+        p.say(id, FX_NO_SUCH_FILE)
+        return
+    }
+    if p.denies(p.nodes[i].path) && kind != FXP_LSTAT && kind != FXP_STAT {
+        p.say(id, 3)
+        return
+    }
+    if kind == FXP_LSTAT || kind == FXP_STAT {
+        let b = std.bytes.Bytes.new()
+        put_attrs(mut b, attrs_of(p.nodes[i]))
+        p.out.push_bytes(packet(FXP_ATTRS, id, b))
+    } else if kind == FXP_SETSTAT {
+        let mode = get_attrs(asked, mut at)?.permissions ?? 0
+        p.nodes[i].mode = (p.nodes[i].mode & 0xF000) | mode
+        p.say(id, 0)
+    } else if kind == FXP_OPENDIR {
+        p.give_handle(id, there)
+    } else if kind == FXP_REMOVE || kind == FXP_RMDIR {
+        let dir = (p.nodes[i].mode & 0xF000) == 0x4000
+        if dir != (kind == FXP_RMDIR) || !p.children(here).is_empty() {
+            p.say(id, FX_FAILURE)
+            return
+        }
+        take(mut p.nodes, i)?
+        p.say(id, 0)
+    } else if kind == FXP_RENAME {
+        let to = p.entry(get_string(asked, mut at)?)
+        if p.find(to) < p.nodes.len() {
+            p.say(id, FX_FAILURE)
+            return
+        }
+        for n in mut p.nodes {
+            if n.path == here || n.path.starts_with("$here/") { n.path = "$to${n.path[here.len()..n.path.len()]}" }
+        }
+        p.say(id, 0)
+    } else {
+        p.say(id, 8)
+    }
+}
+
+priv fn Peer.write(mut p: Peer, path: str, at: u64, data: [u8]) {
+    let i = p.find(path)
+    while p.nodes[i].data.len() < at { p.nodes[i].data.push(0) }
+    let kept = p.nodes[i].data[0..at].to_vec()
+    for x in data { kept.push(x) }
+    p.nodes[i].data = kept
+}
+
+priv fn attrs_of(n: Node) -> Attrs { Attrs { size: .Some(n.data.len()), permissions: .Some(n.mode) } }
+
+// What the tests put and look for.
+
+priv fn put_dir(path: str, mode: u32) needs { Disk } {
+    let node = Node { path: path.clone(), mode: 0x4000 | mode }
+    Disk.change(|mut p: Peer| { p.nodes.push(node.clone()) })
+}
+
+priv fn put_file(path: str, mode: u32, data: [u8]) needs { Disk } {
+    let node = Node { path: path.clone(), mode: 0x8000 | mode, data: data.to_vec() }
+    Disk.change(|mut p: Peer| { p.nodes.push(node.clone()) })
+}
+
+priv fn put_link(path: str, link: str) needs { Disk } {
+    let node = Node { path: path.clone(), mode: 0xA1FF, link: link.clone() }
+    Disk.change(|mut p: Peer| { p.nodes.push(node.clone()) })
+}
+
+priv fn deny(path: str) needs { Disk } {
+    let path = path.clone()
+    Disk.change(|mut p: Peer| { p.denied.push(path.clone()) })
+}
+
+priv fn is_there(path: str) -> bool needs { Disk } { Disk.node(path).is_some() }
+
+/// The permission bits of `path`, or 0o10000 when it isn't there.
+priv fn mode_of(path: str) -> u32 needs { Disk } {
+    if Disk.node(path) is .Some(n) { n.mode & 0o7777 } else { 0o10000 }
+}
+
+priv fn holds(path: str, data: [u8]) -> bool needs { Disk } {
+    if Disk.node(path) is .Some(n) { std.bytes.eq(n.data, data) } else { false }
+}
+
+priv fn local_holds(path: str, data: [u8]) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.exists(path)? && std.bytes.eq(std.sys.Fs.read(path)?, data)
+}
+
+priv fn pattern(len: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..len { out.push((i % 251).to_u8()) }
+    out
+}
+
+/// Runs the tasks to the end and gives the problems. What was found must have been finished.
+priv fn finish_all(mut c: Client, move tasks: Vec<Task>) -> Vec<str> needs { Stream, Disk, std.sys.Fs } fails { SftpError } {
+    let b = Batch.new(move tasks)
+    let turns: u64 = 0
+    while !b.step(mut c)? {
+        turns += 1
+        assert turns < 20000
+    }
+    assert b.step(mut c)?
+    let p = b.progress()
+    assert p.items == p.found
+    assert p.moved == p.total
+    assert Disk.open_handles() == 0
+    b.problems().to_vec()
+}
+
+/// `/home/tree`: an empty folder and an empty file, a program two folders down and a big file.
+priv fn plant(big: [u8]) needs { Disk } {
+    put_dir("/home/tree", 0o750)
+    put_dir("/home/tree/empty", 0o755)
+    put_file("/home/tree/nothing", 0o644, [])
+    put_dir("/home/tree/a", 0o755)
+    put_dir("/home/tree/a/b", 0o700)
+    put_file("/home/tree/a/b/run.sh", 0o755, std.bytes.of_str("#!"))
+    put_file("/home/tree/a/big", 0o600, big)
+    put_dir("/home/to", 0o755)
+}
+
+test "copies files and folders, by the server or through here" {
+    let big = pattern(300000)
+    for by_server in [true, false] {
+        provide { Stream.Memory(by_server), std.sys.SystemFs } {
+            let c = Client.connect()?
+            plant(big)
+            let failed = finish_all(mut c, [
+                Task.Copy { from: "/home/tree/", to_dir: "/home/to" },
+                Task.Copy { from: "/home/tree/a/big", to_dir: "/home/to/" },
+                Task.Copy { from: "/home/tree/a/big", to_dir: "/home/to" },
+                // Beside itself.
+                Task.Copy { from: "/home/tree/a/b/run.sh", to_dir: "/home/tree/a/b" },
+            ])?
+            assert failed.is_empty()
+            assert holds("/home/to/tree/a/big", big) && mode_of("/home/to/tree/a/big") == 0o600
+            assert mode_of("/home/to/tree") == 0o750 && mode_of("/home/to/tree/a/b") == 0o700
+            assert mode_of("/home/to/tree/a/b/run.sh") == 0o755
+            assert holds("/home/to/tree/nothing", []) && is_there("/home/to/tree/empty")
+            assert holds("/home/to/big", big) && holds("/home/to/big copy", big)
+            assert holds("/home/tree/a/b/run copy.sh", std.bytes.of_str("#!"))
+            assert (Disk.copied() > 0) == by_server
+        }
+    }
+}
+
+test "a huge copy goes in pieces, and permissions win over the server's own" {
+    let huge: Vec<u8> = pattern(9000000)
+    provide { Stream.Memory(true), std.sys.SystemFs } {
+        let c = Client.connect()?
+        put_file("/home/huge", 0o4777, huge)
+        assert finish_all(mut c, [Task.Copy { from: "/home/huge", to_dir: "/" }])?.is_empty()
+        assert Disk.copied() == 3
+        // All but the bit that would let it run as somebody else.
+        assert holds("/huge", huge) && mode_of("/huge") == 0o777
+    }
+}
+
+test "moves, and never over something" {
+    provide { Stream.Memory(false), std.sys.SystemFs } {
+        let c = Client.connect()?
+        plant([1])
+        put_file("/home/run.sh", 0o644, [9])
+        put_file("/home/to/run.sh", 0o644, [7])
+        let failed = finish_all(mut c, [
+            Task.Move { from: "/home/run.sh", to_dir: "/home/to" },
+            Task.Move { from: "/home/tree/nothing", to_dir: "/home/to" },
+            Task.Move { from: "/home/tree/a", to_dir: "/home/to" },
+        ])?
+        assert failed.len() == 1 && failed[0] == "/home/run.sh: /home/to/run.sh already exists"
+        assert holds("/home/to/run.sh", [7]) && holds("/home/run.sh", [9])
+        assert is_there("/home/to/nothing") && holds("/home/to/a/big", [1]) && !is_there("/home/tree/a")
+    }
+}
+
+test "a folder does not go inside itself, whatever its name there" {
+    provide { Stream.Memory(true), std.sys.SystemFs } {
+        let c = Client.connect()?
+        plant([1])
+        put_link("/home/shortcut", "/home/tree/a")
+        let tasks: Vec<Task> = []
+        for to in ["/home/tree", "/home/tree/a/b", "/home/shortcut", "/home/./tree/a"] {
+            tasks.push(Task.Copy { from: "/home/tree", to_dir: to.clone() })
+            tasks.push(Task.Move { from: "/home/tree", to_dir: to.clone() })
+        }
+        let failed = finish_all(mut c, move tasks)?
+        assert failed.len() == 8
+        for line in failed { assert line == "/home/tree: a folder can't go inside itself" }
+        // A name that only starts the same is another folder.
+        put_dir("/home/tree2", 0o755)
+        assert finish_all(mut c, [Task.Copy { from: "/home/tree", to_dir: "/home/tree2" }])?.is_empty()
+        assert holds("/home/tree2/tree/a/big", [1])
+    }
+}
+
+test "removes everything inside, and links without what they lead to" {
+    provide { Stream.Memory(false), std.sys.SystemFs } {
+        let c = Client.connect()?
+        plant([1])
+        put_file("/home/keep", 0o644, [5])
+        put_link("/home/tree/a/out", "/home/to")
+        put_link("/home/link", "/home/keep")
+        assert finish_all(mut c, [Task.Remove { path: "/home/tree" }, Task.Remove { path: "/home/link" }])?.is_empty()
+        assert !is_there("/home/tree") && !is_there("/home/link") && !is_there("/home/tree/a/out")
+        assert is_there("/home/keep") && is_there("/home/to")
+        for path in ["/", "", "..", "/home/.."] {
+            assert finish_all(mut c, [Task.Remove { path: path.clone() }])?.len() == 1
+        }
+        assert is_there("/home/keep")
+    }
+}
+
+test "a failure in the middle leaves the rest done" {
+    provide { Stream.Memory(false), std.sys.SystemFs } {
+        let c = Client.connect()?
+        plant(pattern(200000))
+        deny("/home/tree/a/b/run.sh")
+        Disk.change(|mut p: Peer| { p.full = "/home/to/tree/a/big" })
+        let failed = finish_all(mut c, [
+            Task.Copy { from: "/home/gone", to_dir: "/home/to" },
+            Task.Copy { from: "/home/tree", to_dir: "/home/to" },
+        ])?
+        assert failed.len() == 3
+        assert failed[0] == "/home/gone: no such file"
+        assert failed[1] == "/home/tree/a/b/run.sh: permission denied"
+        // It failed half way, and nothing is left of it.
+        assert failed[2] == "/home/tree/a/big: failure" && !is_there("/home/to/tree/a/big")
+        assert is_there("/home/to/tree/empty") && is_there("/home/to/tree/nothing")
+        // One line for the file, none for the folders that can't go because of it.
+        let left = finish_all(mut c, [Task.Remove { path: "/home/tree" }])?
+        assert left.len() == 1 && left[0] == "/home/tree/a/b/run.sh: permission denied"
+        assert is_there("/home/tree/a/b") && !is_there("/home/tree/a/big") && !is_there("/home/tree/empty")
+    }
+}
+
+test "modes reach everything inside, and files keep their execute bits" {
+    provide { Stream.Memory(false), std.sys.SystemFs } {
+        let c = Client.connect()?
+        plant([1])
+        put_file("/home/secret", 0o600, [1])
+        put_link("/home/tree/a/link", "/home/secret")
+        let failed = finish_all(mut c, [Task.SetMode { path: "/home/tree", mode: 0o775, recursive: true }])?
+        assert failed.is_empty()
+        assert mode_of("/home/tree") == 0o775 && mode_of("/home/tree/a/b") == 0o775
+        assert mode_of("/home/tree/a/b/run.sh") == 0o775 && mode_of("/home/tree/a/big") == 0o664
+        assert mode_of("/home/secret") == 0o600
+        // Alone, a file or a folder gets exactly the mode.
+        assert finish_all(mut c, [
+            Task.SetMode { path: "/home/tree/a/big", mode: 0o711, recursive: false },
+            Task.SetMode { path: "/home/tree/a", mode: 0o1777, recursive: false },
+        ])?.is_empty()
+        assert mode_of("/home/tree/a/big") == 0o711 && mode_of("/home/tree/a") == 0o1777 && mode_of("/home/tree/a/b") == 0o775
+        // A mode that closes the folders to their owner is set on the way out.
+        assert finish_all(mut c, [Task.SetMode { path: "/home/tree", mode: 0o444, recursive: true }])?.is_empty()
+        assert mode_of("/home/tree") == 0o444 && mode_of("/home/tree/a/b") == 0o444 && mode_of("/home/tree/a/b/run.sh") == 0o555
+        assert finish_all(mut c, [
+            Task.SetMode { path: "/home/tree", mode: 0o10000, recursive: false },
+            Task.SetMode { path: "/home/tree/a/link", mode: 0o777, recursive: true },
+        ])?.len() == 2
+        assert mode_of("/home/secret") == 0o600
+    }
+}
+
+test "listings without attributes work the same" {
+    provide { Stream.Memory(false), std.sys.SystemFs } {
+        let c = Client.connect()?
+        plant([1])
+        Disk.change(|mut p: Peer| { p.bare = true })
+        assert finish_all(mut c, [Task.SetMode { path: "/home/tree", mode: 0o700, recursive: true }])?.is_empty()
+        assert mode_of("/home/tree/a/b/run.sh") == 0o711 && mode_of("/home/tree/a/big") == 0o600
+        assert finish_all(mut c, [Task.Remove { path: "/home/tree" }])?.is_empty()
+        assert !is_there("/home/tree")
+    }
+}
+
+test "a link in a tree: its file is copied, and a folder is not followed" {
+    provide { Stream.Memory(true), std.sys.SystemEnv, std.sys.SystemFs } {
+        let c = Client.connect()?
+        plant([1, 2, 3])
+        put_link("/home/tree/file", "/home/tree/a/big")
+        put_link("/home/tree/round", "/home/tree")
+        put_link("/home/tree/broken", "/nowhere")
+        let dir = std.r#test.TempDir.with_prefix("sftp-batch")?
+        defer dir.close_quiet()
+        let failed = finish_all(mut c, [
+            Task.Copy { from: "/home/tree", to_dir: "/home/to" },
+            Task.Download { path: "/home/tree", to_dir: dir.path().clone() },
+        ])?
+        assert failed.len() == 4
+        for i in [0u64, 2] {
+            assert failed[i] == "/home/tree/round: a link to a folder, which is not followed"
+            assert failed[i + 1] == "/home/tree/broken: no such file"
+        }
+        assert holds("/home/to/tree/file", [1, 2, 3]) && !is_there("/home/to/tree/round")
+        let tree = std.path.join(dir.path(), "tree")
+        assert local_holds(std.path.join(tree, "file"), [1, 2, 3])?
+        assert !std.sys.Fs.exists(std.path.join(tree, "round"))?
+    }
+}
+
+test "downloads and uploads whole trees, under free names" {
+    let big = pattern(1200000)
+    provide { Stream.Memory(false), std.sys.SystemEnv, std.sys.SystemFs } {
+        let c = Client.connect()?
+        plant(big)
+        let dir = std.r#test.TempDir.with_prefix("sftp-batch")?
+        defer dir.close_quiet()
+        let here = dir.path().clone()
+        let down = Task.Download { path: "/home/tree", to_dir: here.clone() }
+        let one = Task.Download { path: "/home/tree/a/big", to_dir: here.clone() }
+        assert finish_all(mut c, [down.clone(), down, one.clone(), one])?.is_empty()
+        for name in ["tree", "tree copy"] {
+            let tree = std.path.join(here, name)
+            let a = std.path.join(tree, "a")
+            assert local_holds(std.path.join(a, "big"), big)?
+            assert local_holds(std.path.join(std.path.join(a, "b"), "run.sh"), std.bytes.of_str("#!"))?
+            assert local_holds(std.path.join(tree, "nothing"), [])?
+            assert std.sys.Fs.list(std.path.join(tree, "empty"))?.is_empty()
+            assert std.sys.Fs.list(tree)?.len() == 3
+        }
+        assert local_holds(std.path.join(here, "big"), big)? && local_holds(std.path.join(here, "big copy"), big)?
+        // Only those: no `.part` stays.
+        assert std.sys.Fs.list(here)?.len() == 4
+
+        let up = Task.Upload { path: std.path.join(here, "tree"), to_dir: "/home/to" }
+        let file = Task.Upload { path: std.path.join(here, "big"), to_dir: "/home/to" }
+        assert finish_all(mut c, [up.clone(), up, file.clone(), file])?.is_empty()
+        for name in ["tree", "tree copy"] {
+            assert holds("/home/to/$name/a/big", big) && holds("/home/to/$name/a/b/run.sh", std.bytes.of_str("#!"))
+            assert holds("/home/to/$name/nothing", []) && is_there("/home/to/$name/empty")
+        }
+        assert holds("/home/to/big", big) && holds("/home/to/big copy", big)
+
+        // What isn't there, here or on the server.
+        let missing = finish_all(mut c, [
+            Task.Upload { path: std.path.join(here, "gone"), to_dir: "/home/to" },
+            Task.Upload { path: std.path.join(here, "big"), to_dir: "/home/gone" },
+            Task.Download { path: "/home/gone", to_dir: here.clone() },
+            Task.Download { path: "/home/tree/a/big", to_dir: std.path.join(here, "gone") },
+        ])?
+        assert missing.len() == 4
+        assert std.sys.Fs.list(here)?.len() == 4
+    }
+}
+
+test "a link in a local tree: its file is uploaded, and a folder is not followed" {
+    provide { Stream.Memory(false), std.sys.SystemEnv, std.sys.SystemFs } {
+        let c = Client.connect()?
+        put_dir("/home/to", 0o755)
+        let dir = std.r#test.TempDir.with_prefix("sftp-batch")?
+        defer dir.close_quiet()
+        let tree = std.path.join(dir.path(), "tree")
+        std.sys.Fs.create_dir(tree)?
+        let file = std.path.join(dir.path(), "file")
+        std.sys.Fs.write(file, [1, 2])?
+        // Windows only lets some users make links.
+        let linked: bool = try {
+            std.sys.Fs.symlink(file, std.path.join(tree, "file"))?
+            std.sys.Fs.symlink(tree, std.path.join(tree, "round"))?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if !linked { return }
+        let failed = finish_all(mut c, [Task.Upload { path: tree, to_dir: "/home/to" }])?
+        assert failed.len() == 1 && failed[0].ends_with("round: a link to a folder, which is not followed")
+        assert holds("/home/to/tree/file", [1, 2]) && !is_there("/home/to/tree/round")
+    }
+}
+
+test "names that are not for local files are problems" {
+    assert is_safe_local_name("a b.txt") && is_safe_local_name(".env") && is_safe_local_name("console") && is_safe_local_name("com10")
+    for bad in [
+        "..", "a/b", "a\\b", "a:b", "x:y:z", "a?", "a*", "a<b", "a>b", "a|b", "a\"b", "a\nb", "a.", "a ", "NUL", "con.txt",
+        "Com1", "lpt9.log", "aux .c", "com¹",
+    ] {
+        assert !is_safe_local_name(bad)
+    }
+    provide { Stream.Memory(false), std.sys.SystemEnv, std.sys.SystemFs } {
+        let c = Client.connect()?
+        put_dir("/home/odd", 0o755)
+        for name in ["..\\..\\out", "file:stream", "C:x", "nul", "good"] {
+            put_file("/home/odd/$name", 0o644, [1])
+        }
+        put_dir("/home/odd/aux", 0o755)
+        put_file("/home/odd/aux/inside", 0o644, [1])
+        let dir = std.r#test.TempDir.with_prefix("sftp-batch")?
+        defer dir.close_quiet()
+        let failed = finish_all(mut c, [Task.Download { path: "/home/odd", to_dir: dir.path().clone() }])?
+        assert failed.len() == 5
+        for line in failed { assert line.ends_with(": not a name for a local file") }
+        let inside = std.sys.Fs.list(std.path.join(dir.path(), "odd"))?
+        assert inside.len() == 1 && inside[0].name == "good"
+        assert std.sys.Fs.list(dir.path())?.len() == 1
+    }
+}
+
+test "a pipe or a device is not opened" {
+    provide { Stream.Memory(false), std.sys.SystemFs } {
+        let c = Client.connect()?
+        Disk.change(|mut p: Peer| { p.nodes.push(Node { path: "/home/pipe", mode: 0x11A4 }) })
+        let failed = finish_all(mut c, [Task.Copy { from: "/home/pipe", to_dir: "/" }, Task.Remove { path: "/home/pipe" }])?
+        assert failed.len() == 1 && failed[0] == "/home/pipe: not a file or a folder"
+        assert !is_there("/home/pipe")
+    }
+}
+
+test "cancelling leaves no partial file, and the connection works" {
+    let big = pattern(3000000)
+    provide { Stream.Memory(true), std.sys.SystemEnv, std.sys.SystemFs } {
+        let c = Client.connect()?
+        let dir = std.r#test.TempDir.with_prefix("sftp-batch")?
+        defer dir.close_quiet()
+        let here = dir.path().clone()
+        put_file("/home/big", 0o644, big)
+        put_dir("/home/to", 0o755)
+        let down = Batch.new([Task.Download { path: "/home/big", to_dir: here.clone() }, Task.Remove { path: "/home/big" }])
+        while down.progress().moved < 1500000 { assert !down.step(mut c)? }
+        assert std.sys.Fs.exists(std.path.join(here, "big.part"))?
+        assert down.progress().name == "big" && down.progress().total == 3000000
+        down.cancel(mut c)
+        assert down.step(mut c)?
+        assert std.sys.Fs.list(here)?.is_empty() && is_there("/home/big") && Disk.open_handles() == 0
+
+        let local = std.path.join(here, "big")
+        std.sys.Fs.write(local, big.clone())?
+        let up = Batch.new([Task.Upload { path: local, to_dir: "/home/to" }])
+        while up.progress().moved < 1500000 { assert !up.step(mut c)? }
+        assert is_there("/home/to/big")
+        up.cancel(mut c)
+        assert !is_there("/home/to/big") && Disk.open_handles() == 0
+
+        // A copy the server makes, stopped after its first piece.
+        put_file("/home/huge", 0o644, pattern(9000000))
+        let copy = Batch.new([Task.Copy { from: "/home/huge", to_dir: "/home/to" }])
+        while copy.progress().moved == 0 { assert !copy.step(mut c)? }
+        copy.cancel(mut c)
+        assert !is_there("/home/to/huge") && Disk.open_handles() == 0
+        assert (c.stat("/home/big")?.size ?? 0) == 3000000
+    }
+}
+
+test "a connection that is lost fails, and cancelling removes the local part" {
+    provide { Stream.Memory(false), std.sys.SystemEnv, std.sys.SystemFs } {
+        let c = Client.connect()?
+        let dir = std.r#test.TempDir.with_prefix("sftp-batch")?
+        defer dir.close_quiet()
+        put_file("/home/big", 0o644, pattern(3000000))
+        Disk.change(|mut p: Peer| { p.hangs_up = 40 })
+        let b = Batch.new([Task.Download { path: "/home/big", to_dir: dir.path().clone() }])
+        // A file whose answers don't come isn't a failure: the program keeps answering.
+        for _ in 0..200u64 { assert !b.step(mut c)? }
+        assert std.sys.Fs.list(dir.path())?.len() == 1
+        b.cancel(mut c)
+        assert std.sys.Fs.list(dir.path())?.is_empty()
+        let next = Batch.new([Task.Remove { path: "/home/big" }])
+        assert try { next.step(mut c)?; false } catch { SftpError.Transport { .. } => true, _ => false }
+    }
+}
+
+test "each step waits for one answer, and for the contents of a file, none" {
+    let big = pattern(1000000)
+    provide { Stream.Memory(true), std.sys.SystemEnv, std.sys.SystemFs } {
+        let c = Client.connect()?
+        let dir = std.r#test.TempDir.with_prefix("sftp-batch")?
+        defer dir.close_quiet()
+        let local = std.path.join(dir.path(), "local")
+        std.sys.Fs.write(local, big.clone())?
+        put_file("/home/big", 0o644, big)
+        Disk.change(|mut p: Peer| { p.quiet = true })
+        let b = Batch.new([
+            Task.Copy { from: "/home/big", to_dir: "/" },
+            Task.Move { from: "/big", to_dir: "/home/x" },
+            Task.SetMode { path: "/big", mode: 0o600, recursive: false },
+            Task.Download { path: "/home/big", to_dir: dir.path().clone() },
+        ])
+        let idle: u64 = 0
+        while idle < 50 {
+            let before = Disk.waits()
+            assert !b.step(mut c)?
+            let waited = Disk.waits() - before
+            assert waited <= 1
+            idle = if waited == 0 && b.active.is_some() { idle + 1 } else { 0 }
+        }
+        assert b.progress().name == "big" && b.progress().items == 3
+        Disk.change(|mut p: Peer| { p.quiet = false })
+        while !b.step(mut c)? {}
+        assert local_holds(std.path.join(dir.path(), "big"), big)?
+    }
+}

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.8.0
+
+- `Batch`: copy, move, remove, change modes, download and upload many files and whole folders in
+  small steps, with progress, a list of what failed, and `cancel`.
+- `Client.copy_data` copies between two open files without leaving the server, and
+  `Client.upload_with` opens an upload with your own flags and attributes.
+- `is_safe_local_name` says whether a name from a server can be a file on any system.
+- A program that uses `Batch` adds `.Fs` to the `caps` of its `Dep`: a batch reads and writes local
+  files. Others need no change.
+
 ## 0.7.0
 
 - `examples/over_ssh`: SFTP over [blood-ssh](https://github.com/msalexms/blood-ssh), with no other

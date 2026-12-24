@@ -30,6 +30,37 @@ pub fn is_safe_name(name: str) -> bool {
     !(name.len() >= 2 && name.byte(1) == ':')
 }
 
+/// Whether `name` can also be a file on any system: a safe name without the characters, the ending
+/// or the device names (`NUL`, `com1.txt`) that Windows does not take.
+pub fn is_safe_local_name(name: str) -> bool {
+    if !is_safe_name(name) || name.ends_with(".") || name.ends_with(" ") {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < 32 || b == '<' || b == '>' || b == ':' || b == '"' || b == '|' || b == '?' || b == '*' {
+            return false
+        }
+    }
+    let dot: u64 = 0
+    while dot < name.len() && name.byte(dot) != '.' {
+        dot += 1
+    }
+    let stem = std.text.ascii_lower_str(name[0..dot].trim().clone())
+    for device in ["con", "prn", "aux", "nul", "conin$", "conout$"] {
+        if stem == device {
+            return false
+        }
+    }
+    // COM and LPT with a digit, also a superscript one.
+    let numbered = stem.starts_with("com") || stem.starts_with("lpt")
+    if !numbered {
+        return true
+    }
+    let rest = stem[3..stem.len()].clone()
+    !((rest.len() == 1 && rest.byte(0) >= '0' && rest.byte(0) <= '9') || rest == "¹" || rest == "²" || rest == "³")
+}
+
 /// A name that is not in `taken`: `a.txt`, `a copy.txt`, `a copy 2.txt`...
 pub fn unique_name(taken: [str], name: str) -> str {
     if !has(taken, name) {

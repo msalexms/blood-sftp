@@ -14,11 +14,11 @@ In your `package.blood`:
 
 ```blood
 deps: [
-    Dep { name: "sftp", source: .Git { url: "https://github.com/msalexms/blood-sftp", tag: "v0.7.0" }, caps: [.Env], allow_ffi: true }
+    Dep { name: "sftp", source: .Git { url: "https://github.com/msalexms/blood-sftp", tag: "v0.8.0" }, caps: [.Env, .Fs], allow_ffi: true }
 ]
 ```
 
-Then run `blood pkg lock`.
+Then run `blood pkg lock`. `.Fs` is only for `Batch`, which reads and writes local files.
 
 ## Use
 
@@ -35,6 +35,33 @@ fn copy(file: str, folder: str) needs { sftp.Stream, std.sys.Fs, std.sys.Stdio }
     std.sys.Fs.write("$file.back", back)?
 }
 ```
+
+### Many files, without stopping
+
+A `Batch` works on files and whole folders in small steps, so a window can call `step` from its
+loop and keep answering:
+
+```blood
+fn move_in(mut server: sftp.Client) needs { sftp.Stream, std.sys.Fs, std.sys.Stdio } fails { sftp.SftpError } {
+    let batch = sftp.Batch.new([
+        sftp.Task.Upload { path: "photos", to_dir: "/home/me" },
+        sftp.Task.SetMode { path: "/home/me/photos", mode: 0o750, recursive: true },
+        sftp.Task.Copy { from: "/home/me/photos", to_dir: "/home/me/backup" },
+    ])
+    while !batch.step(mut server)? {
+        let p = batch.progress()
+        std.sys.Stdio.eprintln("${p.name}: ${p.items} of ${p.found}, ${p.moved} of ${p.total} bytes")
+    }
+    for line in batch.problems() { std.sys.Stdio.eprintln(line) }
+}
+```
+
+- An item that fails goes to `problems` and the rest goes on. `step` fails only when the connection
+  is lost: then, or to stop, call `cancel`, which removes the file that was half written.
+- `Copy`, `Download` and `Upload` never write over anything: a name already taken becomes `a copy.txt`.
+  For `Move` it is a problem.
+- Copies stay on the server when it has `copy-data`, as OpenSSH 9.0 and later do. Otherwise they go
+  through your program.
 
 ### Over blood-ssh
 
@@ -88,13 +115,14 @@ ffi: Ffi {}
 | --- | --- |
 | Session | `Client.connect`, or `Client.begin` and `finish_connect` to not wait; `realpath` |
 | Files | `read_file`, `write_file`, `stat`, `lstat`, `rename`, `remove_file` |
-| Without waiting | `Client.download` and `Client.upload`, then `poll` from your loop and `finish` |
+| Without waiting | `Client.download` and `Client.upload` (or `upload_with`), then `poll` from your loop and `finish` |
 | Attributes | `set_attrs`, `file_attrs`, `set_file_attrs`: size, owner, permissions and times |
 | Open files | `open` with `FXF_` flags, `read_at`, `write_at`, `close_file` |
 | Links | `read_link`, `make_link`, `hard_link` |
-| Extensions | `supports`, `replace` (rename over a file), `sync`, `space`, `extended` |
+| Extensions | `supports`, `replace` (rename over a file), `sync`, `space`, `copy_data`, `extended` |
 | Folders | `list_dir`, `make_dir`, `make_dir_with`, `remove_dir`, `remove_tree`, `tree_size` |
-| Paths | `join`, `parent`, `is_safe_name`, `unique_name` |
+| Many files, in steps | `Batch.new` with a list of `Task`, then `step`, `progress`, `problems` and `cancel` |
+| Paths | `join`, `parent`, `is_safe_name`, `is_safe_local_name`, `unique_name` |
 | Connection | the `Stream` service: [link.blood](examples/over_ssh/link.blood), your own layer, or on Windows `Process.ssh`, `Process.spawn` and `Stream.Process` |
 
 ## Standards
@@ -104,7 +132,7 @@ the version OpenSSH speaks. `protocol_tests.blood` checks what the client does w
 break it. SSH itself (RFC 4251 to 4254) is in blood-ssh.
 
 Every request of the draft is covered. Of [OpenSSH's extensions](https://github.com/openssh/openssh-portable/blob/master/PROTOCOL),
-`posix-rename`, `hardlink`, `fsync` and `statvfs` have their own function, used only when the server
+`posix-rename`, `hardlink`, `fsync`, `statvfs` and `copy-data` have their own function, used only when the server
 announces them in the version known; `extended` sends any other. Links are made with the arguments
 in the order of the draft or in OpenSSH's, which is the opposite, depending on what the server is.
 
@@ -115,6 +143,17 @@ in the order of the draft or in OpenSSH's, which is the opposite, depending on w
 - `read_file` and `write_file` have one request in flight at a time, so they are slow over
   high-latency links; `Download` and `Upload` keep several.
 - `read_file` and `write_file` hold the whole file in memory.
+- A `Batch` moves one file at a time and each small file costs several round trips, so thousands of
+  them over a distant server are slow. Listing a very large folder is a single step.
+- When no answer has arrived, `step` returns at once: don't call it in a tight loop.
+- A `Batch` doesn't keep dates, nor permissions between the server and your disk. Copies on the server
+  keep them, except the setuid, setgid and sticky bits of files.
+- A `Batch` doesn't follow links to folders: it reports them, `Remove` takes away the link, and a
+  recursive `SetMode` skips links. For a link to a file, it copies or transfers the file.
+- Names that Windows doesn't take (`a:b`, `nul`, `x.`) are not downloaded on any system, and are
+  reported. Names that aren't UTF-8 are reported too.
+- After `cancel`, folders and files already finished stay.
+- `Move` is a rename: the server refuses it between two of its disks.
 - The root package needs `ffi` approval for the Win32 symbols listed in `package.blood` (`Dep { allow_ffi: true }`).
 
 ## Develop
