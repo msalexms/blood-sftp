@@ -111,6 +111,24 @@ test "a program that is not there is an error with its name" {
             assert said == "cannot start /no/such/program: No such file or directory"
             let folder = why_not_started("/etc")
             assert folder == "cannot start /etc: Permission denied"
+            assert why_not_started("/bin/cat\0x").ends_with(": a zero byte in the arguments")
+        }
+    }
+}
+
+test "ssh runs, and says why it can't connect" {
+    if on_linux() {
+        provide { WinPipeSys, std.sys.SystemEnv, std.sys.SystemFs } {
+            if std.sys.Fs.exists("/usr/bin/ssh")? {
+                // Nobody listens on port 1 of this machine.
+                let p = Process.ssh_with(["-F", "none", "-p", "1"], "nobody@127.0.0.1")?
+                provide { Stream.Process(p) } {
+                    let why = why_not_read()
+                    assert why.starts_with("connection closed: ") && why.contains("Connection refused")
+                }
+                p.close()
+                assert is_gone(p)?
+            }
         }
     }
 }
