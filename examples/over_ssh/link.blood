@@ -1,0 +1,88 @@
+/// A blood-ssh connection as the `Stream` of blood-sftp. Copy this file into your program.
+namespace over_ssh
+
+/// A connection with its `sftp` channel open.
+struct Link {
+    client: ssh.Client
+    channel: u32
+    /// What has come from the SFTP server and hasn't been read yet.
+    inbox: std.bytes.Bytes
+    closed: bool
+}
+
+/// Goes through what has happened on the connection.
+fn Link.take_events(mut l: Link) needs { std.sys.Random } fails { ssh.SshError } {
+    loop {
+        let .Some(event) = l.client.next_event()? else { return }
+        match event {
+            .Data { bytes, .. } => l.inbox.push_bytes(bytes.view_of()),
+            .Closed { .. } => l.closed = true,
+            _ => {},
+        }
+    }
+}
+
+/// Sends what the client has to say.
+fn Link.flush(mut l: Link, socket: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let output = l.client.take_output()
+    if output.len() > 0 { std.sys.Net.send(socket, output.view_of())? }
+}
+
+/// Waits for something to arrive.
+fn Link.receive(mut l: Link, socket: std.os.Fd) needs { std.sys.Net, std.sys.Random } fails { ssh.SshError, std.sys.IoError } {
+    let input = std.bytes.Bytes.new()
+    if std.sys.Net.recv_upto(socket, mut input, 65536)? == 0 { l.closed = true }
+    l.client.receive(input.view_of())?
+    l.take_events()?
+    l.flush(socket)?
+}
+
+fn Link.write(mut l: Link, socket: std.os.Fd, bytes: [u8]) needs { std.sys.Net, std.sys.Random } fails { ssh.SshError, std.sys.IoError } {
+    l.client.send(l.channel, bytes)?
+    l.flush(socket)?
+    // The server may have to make room for the rest.
+    while l.client.waiting(l.channel) > 0 && !l.closed { l.receive(socket)? }
+}
+
+fn Link.read(mut l: Link, socket: std.os.Fd, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Net, std.sys.Random } fails { ssh.SshError, std.sys.IoError } {
+    while l.inbox.is_empty() && !l.closed { l.receive(socket)? }
+    let n = l.inbox.len()
+    into.push_bytes(l.inbox.view_of())
+    l.inbox.clear()
+    n
+}
+
+/// Whether there is something to read. It takes in what has arrived, without waiting.
+fn Link.look(mut l: Link, socket: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Random } fails { ssh.SshError, std.sys.IoError } {
+    while l.inbox.is_empty() && !l.closed && std.sys.Net.readable(socket)? > 0 { l.receive(socket)? }
+    l.closed || !l.inbox.is_empty()
+}
+
+fn lost(message: str) -> sftp.SftpError { sftp.SftpError.Transport { message: message.clone() } }
+
+pub layer OverSsh(socket: std.os.Fd, link: std.sync.Shared<std.sync.Mutex<Link>>): sftp.Stream needs { std.sys.Net, std.sys.Random } {
+    fn write_all(bytes: [u8]) fails { sftp.SftpError } {
+        std.sync.Shared.with_mutex<Link, Result<(), sftp.SftpError>>(link, |mut l: Link| -> Result<(), sftp.SftpError> {
+            try { l.write(socket, bytes)?; .Ok(()) } catch {
+                ssh.SshError.Disconnected { message, .. } => .Err(lost(message)),
+                _ => .Err(lost("the SSH connection failed")),
+            }
+        })?
+    }
+    fn read_some(mut into: std.bytes.Bytes) -> u64 fails { sftp.SftpError } {
+        std.sync.Shared.with_mutex<Link, Result<u64, sftp.SftpError>>(link, |mut l: Link| -> Result<u64, sftp.SftpError> {
+            try { .Ok(l.read(socket, mut into)?) } catch {
+                ssh.SshError.Disconnected { message, .. } => .Err(lost(message)),
+                _ => .Err(lost("the SSH connection failed")),
+            }
+        })?
+    }
+    fn ready() -> bool fails { sftp.SftpError } {
+        std.sync.Shared.with_mutex<Link, Result<bool, sftp.SftpError>>(link, |mut l: Link| -> Result<bool, sftp.SftpError> {
+            try { .Ok(l.look(socket)?) } catch {
+                ssh.SshError.Disconnected { message, .. } => .Err(lost(message)),
+                _ => .Err(lost("the SSH connection failed")),
+            }
+        })?
+    }
+}

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.0
+
+- `examples/over_ssh`: SFTP over [blood-ssh](https://github.com/msalexms/blood-ssh), with no other
+  program. Its `link.blood` is a `Stream` to copy into your own.
+- Compiles and is tested on Linux. `Process`, which runs OpenSSH, stays for Windows, and elsewhere
+  fails with a message.
+
 ## 0.6.0
 
 The rest of the protocol:

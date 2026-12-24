@@ -1,0 +1,81 @@
+namespace over_ssh
+
+struct Failed { message: str }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let problem = try {
+            start()?
+            return 0
+        } catch {
+            Failed { message } => message,
+            ssh.SshError.HostKey { message } => message,
+            ssh.SshError.Transport { message } => message,
+            ssh.SshError.Disconnected { message, .. } => message,
+            sftp.SftpError.Status { message, .. } => message,
+            sftp.SftpError.Transport { message } => message,
+            std.sys.IoError { .. } => "a file can't be read, or the connection failed",
+            _ => "the connection failed",
+        }
+        std.sys.Stdio.eprintln(problem)
+    }
+    1
+}
+
+fn start() needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Stdio } fails { Failed, ssh.SshError, sftp.SftpError, std.sys.IoError, std.Malformed } {
+    let args = Vec.new<str>()
+    while std.sys.Env.arg(args.len()) is .Some(one) { args.push(one) }
+    if args.len() != 7 { fail Failed { message: "usage: over_ssh HOST PORT USER KEY KNOWN_HOSTS FILE FOLDER" } }
+    let port = (args[1].parse_u64() ?? 22).to_u32()
+    let key = ssh.PrivateKey.parse(std.sys.Fs.read_text(args[3])?, "")?
+    let socket = ssh.dial(args[0], port, 10000)?
+    defer { let _ = try { std.sys.Net.close(move socket)?; true } catch { _ => false } }
+    let link = log_in(socket, args[0], port, args[2], key, std.sys.Fs.read_text(args[4])?)?
+    let shared = std.sync.Shared.new_mutex<Link>(link)
+    defer std.sync.Shared.release_mutex(move shared)
+    provide { OverSsh(socket, shared) } {
+        copy(args[5], args[6])?
+    }
+}
+
+/// Logs in and opens the `sftp` channel.
+fn log_in(socket: std.os.Fd, host: str, port: u32, user: str, key: ssh.PrivateKey, trusted: str) -> Link needs { std.sys.Net, std.sys.Random } fails { Failed, ssh.SshError, std.sys.IoError } {
+    let client = ssh.Client.new(ssh.Options { known_types: ssh.known_types(trusted, host, port) })?
+    let input = std.bytes.Bytes.new()
+    loop {
+        loop {
+            let .Some(event) = client.next_event()? else { break }
+            match event {
+                .HostKey { key: shown } => {
+                    if ssh.known(trusted, host, port, shown) is .Trusted { client.trust()? }
+                    else { fail Failed { message: "unknown key ${shown.fingerprint()}" } }
+                },
+                .Ready => client.login_key(user, key)?,
+                .LoginRefused { .. } => fail Failed { message: "login refused" },
+                .LoggedIn => {
+                    let channel = client.open_session()?
+                    client.subsystem(channel, "sftp")?
+                },
+                .Accepted { channel, .. } => return Link { client, channel, inbox: std.bytes.Bytes.new(), closed: false },
+                .Refused { .. } => fail Failed { message: "this server has no SFTP" },
+                _ => {},
+            }
+        }
+        let output = client.take_output()
+        if output.len() > 0 { std.sys.Net.send(socket, output.view_of())? }
+        input.clear()
+        if std.sys.Net.recv_upto(socket, mut input, 65536)? == 0 { fail Failed { message: "the server closed the connection" } }
+        client.receive(input.view_of())?
+    }
+}
+
+/// From here on it is only SFTP.
+fn copy(file: str, folder: str) needs { sftp.Stream, std.sys.Fs, std.sys.Stdio } fails { sftp.SftpError, std.sys.IoError } {
+    let data = std.sys.Fs.read(file)?
+    let server = sftp.Client.connect()?
+    let there = sftp.join(folder, "copy.bin")
+    server.write_file(there, data.view_of())?
+    for e in server.list_dir(folder)? { std.sys.Stdio.write_out(std.bytes.of_str("${e.name} ${e.attrs.size ?? 0}\n"))? }
+    let back = server.read_file(there, data.len())?
+    std.sys.Fs.write("$file.back", back)?
+}

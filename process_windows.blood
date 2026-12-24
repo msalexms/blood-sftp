@@ -1,9 +1,12 @@
-/// Windows transport: a child process whose stdin and stdout are the SFTP stream.
+/// For Windows: a child process whose stdin and stdout are the SFTP stream.
 namespace sftp
 
 pub extern service WinPipeSys {
+    @target(os = "windows")
     priv fn create_pipe(mut read_pipe: u64, mut write_pipe: u64, attrs: Option<WinPtr>, size: u32) -> i32 = "CreatePipe";
+    @target(os = "windows")
     priv fn set_handle_information(handle: u64, mask: u32, flags: u32) -> i32 = "SetHandleInformation";
+    @target(os = "windows")
     priv fn create_process_w(
         @ptr app_name: Option<[u16]>,
         @ptr mut cmd_line: [u16],
@@ -16,6 +19,7 @@ pub extern service WinPipeSys {
         @ptr startup_info: [u64],
         mut proc_info: WinProcessInfo,
     ) -> i32 = "CreateProcessW";
+    @target(os = "windows")
     priv fn read_file(
         handle: Option<WinPtr>,
         @ptr mut buf: [u8],
@@ -23,6 +27,7 @@ pub extern service WinPipeSys {
         mut bytes_read: Option<WinU32Out>,
         overlapped: Option<WinPtr>,
     ) -> i32 = "ReadFile";
+    @target(os = "windows")
     priv fn write_file(
         handle: Option<WinPtr>,
         @ptr buf: [u8],
@@ -30,6 +35,7 @@ pub extern service WinPipeSys {
         mut bytes_written: Option<WinU32Out>,
         @ptr mut overlapped: Option<[u64]>,
     ) -> i32 = "WriteFile";
+    @target(os = "windows")
     priv fn peek_named_pipe(
         h_pipe: u64,
         buf: Option<WinPtr>,
@@ -38,9 +44,13 @@ pub extern service WinPipeSys {
         mut total_avail: u32,
         bytes_left: Option<WinPtr>,
     ) -> i32 = "PeekNamedPipe";
+    @target(os = "windows")
     priv fn close_handle(handle: u64) -> i32 = "CloseHandle";
+    @target(os = "windows")
     priv fn terminate_process(h_process: Option<WinPtr>, exit_code: u32) -> i32 = "TerminateProcess";
+    @target(os = "windows")
     priv fn wait_for_single_object(handle: u64, timeout_ms: u32) -> u32 = "WaitForSingleObject";
+    @target(os = "windows")
     priv fn get_last_error() -> u32 = "GetLastError";
 }
 
@@ -74,8 +84,9 @@ pub struct Process {
 
 priv fn ptr(addr: u64) -> Option<WinPtr> { .Some(WinPtr { addr }) }
 
-/// Starts `program` (a full path, so the current folder is never searched) with `args`.
+/// Only on Windows; elsewhere it fails. Starts `program` (a full path, so the current folder is never searched) with `args`.
 pub fn Process.spawn(program: str, args: [str]) -> Process needs { WinPipeSys } fails { SftpError } {
+    if std.os.target() != .Windows { fail SftpError.Transport { message: "Process is only for Windows" } }
     let cmd = std.sys.command(program)
     for a in args {
         std.sys.arg(mut cmd, a.clone())
@@ -127,6 +138,7 @@ pub fn Process.spawn(program: str, args: [str]) -> Process needs { WinPipeSys } 
 
 /// What the child has written to stderr so far (why `ssh` failed, for instance).
 pub fn Process.diagnostics(p: Process) -> str needs { WinPipeSys } {
+    if std.os.target() != .Windows { return "" }
     let available: u32 = 0
     if WinPipeSys.peek_named_pipe(p.stderr, .None, 0, .None, mut available, .None) == 0 || available == 0 {
         return ""
@@ -142,6 +154,7 @@ pub fn Process.diagnostics(p: Process) -> str needs { WinPipeSys } {
 
 /// Closes the pipes and ends the child, giving it two seconds to exit by itself.
 pub fn Process.close(p: Process) needs { WinPipeSys } {
+    if std.os.target() != .Windows { return }
     WinPipeSys.close_handle(p.stdin)
     if WinPipeSys.wait_for_single_object(p.handle, 2000) != 0 {
         let _ = WinPipeSys.terminate_process(ptr(p.handle), 1)
@@ -153,6 +166,7 @@ pub fn Process.close(p: Process) needs { WinPipeSys } {
 
 /// Like `close` without waiting: for a connection that is still being made.
 pub fn Process.abort(p: Process) needs { WinPipeSys } {
+    if std.os.target() != .Windows { return }
     let _ = WinPipeSys.terminate_process(ptr(p.handle), 1)
     p.close()
 }
@@ -188,6 +202,7 @@ pub fn Process.ssh_with(options: [str], destination: str) -> Process needs { Win
 /// The SFTP stream of a running child.
 pub layer Stream.Process(p: Process): Stream needs { WinPipeSys } {
     fn write_all(bytes: [u8]) fails { SftpError } {
+        if std.os.target() != .Windows { fail SftpError.Transport { message: "Process is only for Windows" } }
         let done: u64 = 0
         while done < bytes.len() {
             let n: Option<WinU32Out> = .Some(WinU32Out { value: 0 })
@@ -200,6 +215,7 @@ pub layer Stream.Process(p: Process): Stream needs { WinPipeSys } {
         }
     }
     fn read_some(mut into: std.bytes.Bytes) -> u64 fails { SftpError } {
+        if std.os.target() != .Windows { fail SftpError.Transport { message: "Process is only for Windows" } }
         let chunk = std.bytes.Bytes.new()
         chunk.resize(65536, 0)
         let got: Option<WinU32Out> = .Some(WinU32Out { value: 0 })
@@ -211,6 +227,7 @@ pub layer Stream.Process(p: Process): Stream needs { WinPipeSys } {
         n
     }
     fn ready() -> bool fails { SftpError } {
+        if std.os.target() != .Windows { fail SftpError.Transport { message: "Process is only for Windows" } }
         let waiting: u32 = 0
         if WinPipeSys.peek_named_pipe(p.stdout, .None, 0, .None, mut waiting, .None) == 0 {
             fail SftpError.Transport { message: "connection closed: ${p.diagnostics()}" }

@@ -1,0 +1,11 @@
+/// SFTP over blood-ssh, with no other program: `over_ssh HOST PORT USER KEY KNOWN_HOSTS FILE FOLDER`
+/// uploads a file to a folder of the server, lists the folder and brings the file back.
+Package {
+    name: "over_ssh"
+    src: "."
+    entry: "over_ssh.main"
+    deps: [
+        Dep { name: "ssh", source: .Git { url: "https://github.com/msalexms/blood-ssh", tag: "v0.1.0" }, caps: [.Net, .Random] }
+        Dep { name: "sftp", source: .Git { url: "https://github.com/msalexms/blood-sftp", tag: "v0.7.0" }, caps: [.Env], allow_ffi: true }
+    ]
+}
