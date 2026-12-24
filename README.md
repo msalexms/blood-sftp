@@ -8,11 +8,11 @@ Requires Blood 0.0.19. Blood is pre-alpha, so expect this library to change with
 
 ## Install
 
-In your `package.blood` (replace `OWNER` with the account that hosts the repository):
+In your `package.blood`:
 
 ```blood
 deps: [
-    Dep { name: "sftp", source: .Git { url: "https://github.com/OWNER/blood-sftp", tag: "v0.6.0" }, allow_ffi: true }
+    Dep { name: "sftp", source: .Git { url: "https://github.com/msalexms/blood-sftp", tag: "v0.6.0" }, caps: [.Env], allow_ffi: true }
 ]
 ```
 
