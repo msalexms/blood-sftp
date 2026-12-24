@@ -605,6 +605,14 @@ test "downloads and uploads whole trees, under free names" {
         }
         assert holds("/home/to/big", big) && holds("/home/to/big copy", big)
 
+        // The way a Windows dialog writes a path. Elsewhere `\` is part of a name, and refused.
+        let dialog = finish_all(mut c, [Task.Upload { path: "$here\\big", to_dir: "/home" }])?
+        if std.path.host_flavor() is .Windows {
+            assert dialog.is_empty() && holds("/home/big", big)
+        } else {
+            assert dialog.len() == 1
+        }
+
         // What isn't there, here or on the server.
         let missing = finish_all(mut c, [
             Task.Upload { path: std.path.join(here, "gone"), to_dir: "/home/to" },

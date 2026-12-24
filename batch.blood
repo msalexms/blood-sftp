@@ -133,7 +133,7 @@ pub fn Batch.new(move tasks: Vec<Task>) -> Batch {
             .Download { path, to_dir } => Work { dir: to_dir.clone(), ..on_server(.Download, path, "") },
             .Upload { path, to_dir } => Work {
                 op: .Upload, from: path.clone(), dir: folder(to_dir),
-                name: std.path.file_name(path) ?? "",
+                name: std.path.file_name_in(std.path.host_flavor(), path) ?? "",
             },
         })
     }
