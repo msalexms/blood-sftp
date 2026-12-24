@@ -1,6 +1,8 @@
-/// For Windows: a child process whose stdin and stdout are the SFTP stream.
+/// A child process whose stdin and stdout are the SFTP stream, on Windows and Linux.
 namespace sftp
 
+/// The system calls behind `Process`, on Windows and on Linux. The name is from when there was only
+/// Windows; it stays because callers write it in their `needs`.
 pub extern service WinPipeSys {
     @target(os = "windows")
     priv fn create_pipe(mut read_pipe: u64, mut write_pipe: u64, attrs: Option<WinPtr>, size: u32) -> i32 = "CreatePipe";
@@ -52,6 +54,63 @@ pub extern service WinPipeSys {
     priv fn wait_for_single_object(handle: u64, timeout_ms: u32) -> u32 = "WaitForSingleObject";
     @target(os = "windows")
     priv fn get_last_error() -> u32 = "GetLastError";
+
+    // On Linux a `sigset_t`, a `pollfd` and the two objects of `posix_spawn` go as words.
+    @target(os = "linux")
+    priv fn pipe2(@ptr mut ends: [i32], flags: i32) -> i32 fails { std.os.Errno } = "pipe2";
+    @target(os = "linux")
+    priv fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 fails { std.os.Errno } = "fcntl";
+    @target(os = "linux")
+    priv fn close_fd(fd: i32) -> i32 fails { std.os.Errno } = "close";
+    @target(os = "linux")
+    priv fn read_fd(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "read";
+    @target(os = "linux")
+    priv fn write_fd(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } = "write";
+    @target(os = "linux")
+    priv fn poll(@ptr mut fds: [u64], count: u64, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll";
+    @target(os = "linux")
+    priv fn waitpid(pid: i32, mut status: i32, options: i32) -> i32 fails { std.os.Errno } = "waitpid";
+    @target(os = "linux")
+    priv fn kill(pid: i32, signal: i32) -> i32 = "kill";
+    @target(os = "linux")
+    priv fn thread_sigmask(how: i32, @ptr set: [u64], @ptr mut old: [u64]) -> i32 = "pthread_sigmask";
+    @target(os = "linux")
+    priv fn sigpending(@ptr mut set: [u64]) -> i32 = "sigpending";
+    @target(os = "linux")
+    priv fn sigtimedwait(@ptr set: [u64], info: u64, @ptr timeout: [u64]) -> i32 = "sigtimedwait";
+    @target(os = "linux")
+    priv fn clock_gettime(clock: i32, @ptr mut time: [i64]) -> i32 = "clock_gettime";
+    @target(os = "linux")
+    priv fn dlsym(library: u64, name: std.ffi.CStr) -> u64 = "dlsym";
+    @target(os = "linux")
+    priv fn bcopy(from: u64, @ptr mut to: [u64], len: u64) = "bcopy";
+    @target(os = "linux")
+    priv fn strchr(@ptr text: [u8], byte: i32) -> u64 = "strchr";
+    @target(os = "linux")
+    priv fn actions_init(@ptr mut actions: [u64]) -> i32 = "posix_spawn_file_actions_init";
+    @target(os = "linux")
+    priv fn actions_dup2(@ptr mut actions: [u64], from: i32, to: i32) -> i32 = "posix_spawn_file_actions_adddup2";
+    @target(os = "linux")
+    priv fn actions_destroy(@ptr mut actions: [u64]) -> i32 = "posix_spawn_file_actions_destroy";
+    @target(os = "linux")
+    priv fn attrs_init(@ptr mut attrs: [u64]) -> i32 = "posix_spawnattr_init";
+    @target(os = "linux")
+    priv fn attrs_flags(@ptr mut attrs: [u64], flags: i16) -> i32 = "posix_spawnattr_setflags";
+    @target(os = "linux")
+    priv fn attrs_sigmask(@ptr mut attrs: [u64], @ptr set: [u64]) -> i32 = "posix_spawnattr_setsigmask";
+    @target(os = "linux")
+    priv fn attrs_sigdefault(@ptr mut attrs: [u64], @ptr set: [u64]) -> i32 = "posix_spawnattr_setsigdefault";
+    @target(os = "linux")
+    priv fn attrs_destroy(@ptr mut attrs: [u64]) -> i32 = "posix_spawnattr_destroy";
+    @target(os = "linux")
+    priv fn posix_spawn(
+        mut pid: i32,
+        @ptr path: [u8],
+        @ptr actions: [u64],
+        @ptr attrs: [u64],
+        @ptr argv: [u64],
+        envp: u64,
+    ) -> i32 = "posix_spawn";
 }
 
 @derive(Copy)
@@ -73,7 +132,7 @@ priv struct WinProcessInfo {
     thread_id: u32
 }
 
-/// Handles of a running child. Copyable; call `close` once when done.
+/// Handles of a running child (on Linux its pid and descriptors). Copyable; call `close` once when done.
 @derive(Copy)
 pub struct Process {
     priv handle: u64
@@ -84,9 +143,11 @@ pub struct Process {
 
 priv fn ptr(addr: u64) -> Option<WinPtr> { .Some(WinPtr { addr }) }
 
-/// Only on Windows; elsewhere it fails. Starts `program` (a full path, so the current folder is never searched) with `args`.
+/// On Windows and Linux; elsewhere it fails. Starts `program` (a full path: neither `PATH` nor the
+/// current folder is searched) with `args`, without a shell.
 pub fn Process.spawn(program: str, args: [str]) -> Process needs { WinPipeSys } fails { SftpError } {
-    if std.os.target() != .Windows { fail SftpError.Transport { message: "Process is only for Windows" } }
+    if std.os.target() == .Linux { return linux_spawn(program, args)? }
+    if std.os.target() != .Windows { fail SftpError.Transport { message: "Process is only for Windows and Linux" } }
     let cmd = std.sys.command(program)
     for a in args {
         std.sys.arg(mut cmd, a.clone())
@@ -138,6 +199,7 @@ pub fn Process.spawn(program: str, args: [str]) -> Process needs { WinPipeSys } 
 
 /// What the child has written to stderr so far (why `ssh` failed, for instance).
 pub fn Process.diagnostics(p: Process) -> str needs { WinPipeSys } {
+    if std.os.target() == .Linux { return linux_diagnostics(p) }
     if std.os.target() != .Windows { return "" }
     let available: u32 = 0
     if WinPipeSys.peek_named_pipe(p.stderr, .None, 0, .None, mut available, .None) == 0 || available == 0 {
@@ -154,6 +216,10 @@ pub fn Process.diagnostics(p: Process) -> str needs { WinPipeSys } {
 
 /// Closes the pipes and ends the child, giving it two seconds to exit by itself.
 pub fn Process.close(p: Process) needs { WinPipeSys } {
+    if std.os.target() == .Linux {
+        linux_close(p, 2000000000)
+        return
+    }
     if std.os.target() != .Windows { return }
     WinPipeSys.close_handle(p.stdin)
     if WinPipeSys.wait_for_single_object(p.handle, 2000) != 0 {
@@ -166,13 +232,18 @@ pub fn Process.close(p: Process) needs { WinPipeSys } {
 
 /// Like `close` without waiting: for a connection that is still being made.
 pub fn Process.abort(p: Process) needs { WinPipeSys } {
+    if std.os.target() == .Linux {
+        linux_close(p, 0)
+        return
+    }
     if std.os.target() != .Windows { return }
     let _ = WinPipeSys.terminate_process(ptr(p.handle), 1)
     p.close()
 }
 
 /// Runs OpenSSH's `sftp` subsystem on `destination` (`user@host` or a `~/.ssh/config` alias).
-/// Authentication must not need typing: use a key or `ssh-agent`.
+/// It is `/usr/bin/ssh` on Linux and the one of the system on Windows. Authentication must not need
+/// typing: use a key or `ssh-agent`.
 pub fn Process.ssh(destination: str, port: u16) -> Process needs { WinPipeSys, std.sys.Env } fails { SftpError } {
     Process.ssh_with(["-p", "$port"], destination)?
 }
@@ -183,7 +254,12 @@ pub fn Process.ssh_with(options: [str], destination: str) -> Process needs { Win
     if destination.starts_with("-") {
         fail SftpError.Transport { message: "destination cannot start with '-'" }
     }
-    let root = std.sys.Env.var("SystemRoot") ?? "C:\\Windows"
+    let ssh = if std.os.target() == .Windows {
+        let root = std.sys.Env.var("SystemRoot") ?? "C:\\Windows"
+        "$root\\System32\\OpenSSH\\ssh.exe"
+    } else {
+        "/usr/bin/ssh"
+    }
     let args: Vec<str> = [
         "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
         "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2",
@@ -196,13 +272,20 @@ pub fn Process.ssh_with(options: [str], destination: str) -> Process needs { Win
     }
     args.push(destination.clone())
     args.push("sftp")
-    Process.spawn("$root\\System32\\OpenSSH\\ssh.exe", args.view_of())?
+    Process.spawn(ssh, args.view_of())?
 }
 
-/// The SFTP stream of a running child.
+/// The SFTP stream of a running child. `write_all` blocks while the pipe is full. A child that
+/// can't write its own output stops reading, so a caller that writes more than the two pipes hold
+/// (256 KB each) without reading in between never returns, on Windows and on Linux. `Client`
+/// reads its answers in time.
 pub layer Stream.Process(p: Process): Stream needs { WinPipeSys } {
     fn write_all(bytes: [u8]) fails { SftpError } {
-        if std.os.target() != .Windows { fail SftpError.Transport { message: "Process is only for Windows" } }
+        if std.os.target() == .Linux {
+            linux_write_all(p, bytes)?
+            return
+        }
+        if std.os.target() != .Windows { fail SftpError.Transport { message: "Process is only for Windows and Linux" } }
         let done: u64 = 0
         while done < bytes.len() {
             let n: Option<WinU32Out> = .Some(WinU32Out { value: 0 })
@@ -215,7 +298,8 @@ pub layer Stream.Process(p: Process): Stream needs { WinPipeSys } {
         }
     }
     fn read_some(mut into: std.bytes.Bytes) -> u64 fails { SftpError } {
-        if std.os.target() != .Windows { fail SftpError.Transport { message: "Process is only for Windows" } }
+        if std.os.target() == .Linux { return linux_read_some(p, mut into)? }
+        if std.os.target() != .Windows { fail SftpError.Transport { message: "Process is only for Windows and Linux" } }
         let chunk = std.bytes.Bytes.new()
         chunk.resize(65536, 0)
         let got: Option<WinU32Out> = .Some(WinU32Out { value: 0 })
@@ -227,7 +311,8 @@ pub layer Stream.Process(p: Process): Stream needs { WinPipeSys } {
         n
     }
     fn ready() -> bool fails { SftpError } {
-        if std.os.target() != .Windows { fail SftpError.Transport { message: "Process is only for Windows" } }
+        if std.os.target() == .Linux { return linux_ready(p)? }
+        if std.os.target() != .Windows { fail SftpError.Transport { message: "Process is only for Windows and Linux" } }
         let waiting: u32 = 0
         if WinPipeSys.peek_named_pipe(p.stdout, .None, 0, .None, mut waiting, .None) == 0 {
             fail SftpError.Transport { message: "connection closed: ${p.diagnostics()}" }

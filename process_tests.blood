@@ -1,0 +1,150 @@
+/// `Process` against programs any Linux has. On Windows these do nothing: `server_tests.blood`
+/// covers it there.
+namespace sftp
+
+priv fn on_linux() -> bool { std.os.target() == .Linux }
+
+priv fn message_of(e: SftpError) -> str {
+    match e { SftpError.Transport { message } => message.clone(), _ => "another error" }
+}
+
+priv fn why_not_started(program: str) -> str needs { WinPipeSys } {
+    try { Process.spawn(program, [])?; "" } catch { e => message_of(e) }
+}
+
+/// Waits without blocking until there is something to read or the connection ends.
+priv fn why_not_ready() -> str needs { Stream } {
+    try { while !Stream.ready()? {}; "" } catch { e => message_of(e) }
+}
+
+priv fn why_not_read() -> str needs { Stream } {
+    let into = std.bytes.Bytes.new()
+    try { Stream.read_some(mut into)?; "" } catch { e => message_of(e) }
+}
+
+priv fn why_not_written() -> str needs { Stream } {
+    try { Stream.write_all(std.bytes.of_str("hello"))?; "" } catch { e => message_of(e) }
+}
+
+/// Reaped, so not even a zombie is left.
+priv fn is_gone(p: Process) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    !std.sys.Fs.exists("/proc/${p.handle}")?
+}
+
+priv fn ms_since(start: u64) -> u64 needs { WinPipeSys } { (linux_now() - start) / 1000000 }
+
+test "a child echoes what it is sent, more than one pipe holds" {
+    if on_linux() {
+        provide { WinPipeSys, std.sys.SystemFs } {
+            let p = Process.spawn("/bin/cat", [])?
+            provide { Stream.Process(p) } {
+                assert !Stream.ready()?
+                let data = std.bytes.Bytes.new()
+                for i in 0..100000u64 { data.push_byte((i % 251).to_u8()) }
+                Stream.write_all(data.view_of())?
+                let back = std.bytes.Bytes.new()
+                while back.len() < data.len() { Stream.read_some(mut back)? }
+                assert std.bytes.eq(back.view_of(), data.view_of())
+                assert !Stream.ready()?
+            }
+            assert p.diagnostics() == ""
+            p.close()
+            assert is_gone(p)?
+        }
+    }
+}
+
+test "arguments and environment arrive as they are" {
+    if on_linux() {
+        provide { WinPipeSys } {
+            let p = Process.spawn("/bin/sh", ["-c", "printf '%s|' \"$$@\"; test -n \"$$PATH\" && printf env", "sh", "a b", "", "$$(x) *"])?
+            let back = std.bytes.Bytes.new()
+            provide { Stream.Process(p) } {
+                while back.len() < 15 { Stream.read_some(mut back)? }
+            }
+            p.close()
+            assert std.text.from_utf8_lossy(back.view_of()) == "a b||$$(x) *|env"
+        }
+    }
+}
+
+test "a child that ends says why, after its last output" {
+    if on_linux() {
+        provide { WinPipeSys, std.sys.SystemFs } {
+            let p = Process.spawn("/bin/sh", ["-c", "echo last; echo no such host >&2; exit 3"])?
+            provide { Stream.Process(p) } {
+                while !Stream.ready()? {}
+                let back = std.bytes.Bytes.new()
+                Stream.read_some(mut back)?
+                assert std.text.from_utf8_lossy(back.view_of()) == "last\n"
+                assert why_not_ready() == "connection closed: no such host"
+                assert why_not_read() == "connection closed: "
+            }
+            p.close()
+            assert is_gone(p)?
+        }
+    }
+}
+
+test "writing to a dead child is an error, not the end of the program" {
+    if on_linux() {
+        provide { WinPipeSys, std.sys.SystemFs, std.sys.ProcSys } {
+            // As a program starts, also when whoever runs the tests ignores the signal.
+            if std.os.target() == .Linux { std.sys.ProcSys.signal(13, 0) }
+            let p = Process.spawn("/bin/sh", ["-c", "echo refused >&2"])?
+            provide { Stream.Process(p) } {
+                assert why_not_ready() == "connection closed: refused"
+                for _ in 0..3u64 {
+                    assert why_not_written() == "write failed: Broken pipe"
+                }
+            }
+            p.close()
+            assert is_gone(p)?
+        }
+    }
+}
+
+test "a program that is not there is an error with its name" {
+    if on_linux() {
+        provide { WinPipeSys } {
+            let said = why_not_started("/no/such/program")
+            assert said == "cannot start /no/such/program: No such file or directory"
+            let folder = why_not_started("/etc")
+            assert folder == "cannot start /etc: Permission denied"
+        }
+    }
+}
+
+test "a child that doesn't end by itself is killed after two seconds, and at once by abort" {
+    if on_linux() {
+        provide { WinPipeSys, std.sys.SystemFs } {
+            let stubborn = Process.spawn("/bin/sleep", ["30"])?
+            let start = linux_now()
+            stubborn.close()
+            let took = ms_since(start)
+            assert took >= 1900 && took < 10000
+            assert is_gone(stubborn)?
+
+            let other = Process.spawn("/bin/sleep", ["30"])?
+            start = linux_now()
+            other.abort()
+            assert ms_since(start) < 1500
+            assert is_gone(other)?
+        }
+    }
+}
+
+test "a child doesn't hold the pipes of another" {
+    if on_linux() {
+        provide { WinPipeSys, std.sys.SystemFs } {
+            let first = Process.spawn("/bin/cat", [])?
+            let second = Process.spawn("/bin/sleep", ["30"])?
+            // With a copy of its stdin in `second`, `cat` would never see the end.
+            let start = linux_now()
+            first.close()
+            assert ms_since(start) < 1500
+            second.abort()
+            assert is_gone(first)? && is_gone(second)?
+        }
+    }
+}

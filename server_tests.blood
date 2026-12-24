@@ -1,11 +1,14 @@
-/// End-to-end tests against a real OpenSSH `sftp-server` (the one Git for Windows ships).
-/// They are skipped when it is not installed.
+/// End-to-end tests against a real OpenSSH `sftp-server` (on Windows, the one Git
+/// ships). They are skipped when it is not installed.
 namespace sftp
 
-priv const SERVER: str = "C:\\Program Files\\Git\\usr\\lib\\ssh\\sftp-server.exe"
+priv const SERVER: str = if std.os.linux() { "/usr/lib/openssh/sftp-server" } else {
+    "C:\\Program Files\\Git\\usr\\lib\\ssh\\sftp-server.exe"
+}
 
-/// `C:\dir\x` as the MSYS server names it: `/c/dir/x`.
+/// `C:\dir\x` as the MSYS server names it: `/c/dir/x`. On Linux it is the same path.
 priv fn server_path(windows: str) -> str {
+    if std.os.target() == .Linux { return windows.clone() }
     let unix = windows.replace("\\", "/")
     let drive = std.text.ascii_lower_str(unix[0..1].clone())
     "/$drive${unix[2..unix.len()]}"
@@ -183,8 +186,8 @@ test "a batch with a real sftp-server" {
 test "talks to a real sftp-server" {
     provide { WinPipeSys, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
         if std.sys.Fs.exists(SERVER)? {
-            let temp = std.sys.Env.var("TEMP") ?? "C:\\Windows\\Temp"
-            let dir = "$temp\\sftp-test-${std.sys.Clock.now()}"
+            let temp = if std.os.target() == .Linux { "/tmp" } else { std.sys.Env.var("TEMP") ?? "C:\\Windows\\Temp" }
+            let dir = std.path.join(temp, "sftp-test-${std.sys.Clock.now()}")
             std.sys.Fs.make_dir_all(dir)?
             let root = server_path(dir)
             let server = Process.spawn(SERVER, [])?

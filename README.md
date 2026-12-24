@@ -3,8 +3,8 @@
 **SFTP for Blood.** A SFTP (protocol version 3) client written in [Blood](https://github.com/anomalyco/blood), plus folder operations and safe remote path helpers. No dependencies.
 
 The protocol is pure Blood and goes over any connection. With [blood-ssh](https://github.com/msalexms/blood-ssh)
-everything down to the socket is Blood, with no other program, and it works on Linux and Windows. On
-Windows it can also use the OpenSSH that comes with the system, with your `ssh-agent` and `~/.ssh/config`.
+everything down to the socket is Blood, with no other program. It can also use the OpenSSH that comes
+with the system, with your `ssh-agent` and `~/.ssh/config`. Both work on Linux and Windows.
 
 Requires Blood 0.0.19. Blood is pre-alpha, so expect this library to change with it.
 
@@ -14,7 +14,7 @@ In your `package.blood`:
 
 ```blood
 deps: [
-    Dep { name: "sftp", source: .Git { url: "https://github.com/msalexms/blood-sftp", tag: "v0.8.0" }, caps: [.Env, .Fs], allow_ffi: true }
+    Dep { name: "sftp", source: .Git { url: "https://github.com/msalexms/blood-sftp", tag: "v0.9.0" }, caps: [.Env, .Fs], allow_ffi: true }
 ]
 ```
 
@@ -75,9 +75,10 @@ provide { OverSsh(socket, link) } {
 }
 ```
 
-### Over OpenSSH, on Windows
+### Over OpenSSH
 
-`Process.ssh` runs `ssh -s <host> sftp`:
+`Process.ssh` runs the system's `ssh -s <host> sftp`, on Windows and Linux. The service is called
+`WinPipeSys` on both:
 
 ```blood
 namespace app
@@ -123,7 +124,7 @@ ffi: Ffi {}
 | Folders | `list_dir`, `make_dir`, `make_dir_with`, `remove_dir`, `remove_tree`, `tree_size` |
 | Many files, in steps | `Batch.new` with a list of `Task`, then `step`, `progress`, `problems` and `cancel` |
 | Paths | `join`, `parent`, `is_safe_name`, `is_safe_local_name`, `unique_name` |
-| Connection | the `Stream` service: [link.blood](examples/over_ssh/link.blood), your own layer, or on Windows `Process.ssh`, `Process.spawn` and `Stream.Process` |
+| Connection | the `Stream` service: [link.blood](examples/over_ssh/link.blood), your own layer, or `Process.ssh`, `Process.spawn` and `Stream.Process` |
 
 ## Standards
 
@@ -138,8 +139,11 @@ in the order of the draft or in OpenSSH's, which is the opposite, depending on w
 
 ## Limits
 
-- `Process` is only for Windows; elsewhere it fails with a message. It can't ask for a password: `ssh`
-  runs with `BatchMode=yes`, so use a key or `ssh-agent`.
+- `Process` is for Windows and Linux; elsewhere it fails with a message. It can't ask for a password:
+  `ssh` runs with `BatchMode=yes`, so use a key or `ssh-agent`. On Linux it is `/usr/bin/ssh`.
+- With a `Process`, writing blocks when the child isn't reading, and a child that can't write its own
+  output stops reading. `Client` reads its answers in time; a program that uses `Stream` directly must
+  do so too.
 - `read_file` and `write_file` have one request in flight at a time, so they are slow over
   high-latency links; `Download` and `Upload` keep several.
 - `read_file` and `write_file` hold the whole file in memory.
@@ -154,7 +158,7 @@ in the order of the draft or in OpenSSH's, which is the opposite, depending on w
   reported. Names that aren't UTF-8 are reported too.
 - After `cancel`, folders and files already finished stay.
 - `Move` is a rename: the server refuses it between two of its disks.
-- The root package needs `ffi` approval for the Win32 symbols listed in `package.blood` (`Dep { allow_ffi: true }`).
+- The root package needs `ffi` approval for the system functions listed in `package.blood` (`Dep { allow_ffi: true }`).
 
 ## Develop
 

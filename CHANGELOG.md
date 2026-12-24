@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.0
+
+- `Process` and `Stream.Process` also work on Linux, with the same functions: `Process.ssh` runs
+  `/usr/bin/ssh`. Programs that already use them need no change, and still write `sftp.WinPipeSys`.
+- On Linux, writing to a program that has ended is an error like any other: `SIGPIPE` doesn't end
+  yours, and how your program treats that signal is not changed.
+
 ## 0.8.0
 
 - `Batch`: copy, move, remove, change modes, download and upload many files and whole folders in

@@ -2,8 +2,7 @@
 /// file without waiting, see `Download` and `Upload`.
 namespace sftp
 
-/// The byte stream to an `sftp` subsystem. Provide `Stream.Process` (see the Windows
-/// transport) or your own layer.
+/// The byte stream to an `sftp` subsystem. Provide `Stream.Process` (see `Process`) or your own layer.
 pub service Stream {
     fn write_all(bytes: [u8]) fails { SftpError };
     /// Appends at least one byte to `into`; returns 0 at end of stream.
