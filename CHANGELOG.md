@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.11.1
+
+- **Security**: `Server` followed symbolic links out of its folder, and a client could make one: it could
+  reach everything the account running the server can. Now links are followed only inside of the folder.
+  Update if you use `Server` with clients you don't fully trust.
+- `Server`: creating a file only if it is new no longer writes through a link.
+
 ## 0.11.0
 
 - `Server`: an SFTP server for a folder, over any connection. `examples/serve` is a whole program.

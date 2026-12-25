@@ -5,6 +5,6 @@ Package {
     src: "."
     entry: "serve.main"
     deps: [
-        Dep { name: "sftp", source: .Git { url: "https://github.com/msalexms/blood-sftp", tag: "v0.11.0" }, caps: [.Env, .Fs], allow_ffi: true }
+        Dep { name: "sftp", source: .Git { url: "https://github.com/msalexms/blood-sftp", tag: "v0.11.1" }, caps: [.Env, .Fs], allow_ffi: true }
     ]
 }

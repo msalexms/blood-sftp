@@ -28,7 +28,7 @@ In your `package.blood`:
 
 ```blood
 deps: [
-    Dep { name: "sftp", source: .Git { url: "https://github.com/msalexms/blood-sftp", tag: "v0.11.0" }, caps: [.Env, .Fs], allow_ffi: true }
+    Dep { name: "sftp", source: .Git { url: "https://github.com/msalexms/blood-sftp", tag: "v0.11.1" }, caps: [.Env, .Fs], allow_ffi: true }
 ]
 ```
 
@@ -143,10 +143,11 @@ while std.sys.Stdio.read_in_max(mut input, 65536)? > 0 {
 server.close()
 ```
 
-**The folder is not a sandbox.** `Server` doesn't limit who does what: whoever has the connection
-can read, write and delete in it. The text of a path can't climb out of it, but symbolic links are
-followed wherever they lead, and a client can make a link to any place. Serve it only to clients you
-would let into the whole account that runs it.
+**What a client can reach.** Whoever has the connection can read, write and delete in the folder, and
+nothing outside of it: neither with `..` nor through symbolic links, which are followed only while they
+stay inside. A client can still make a link to any place, which other programs may follow. The links are
+checked just before each operation, so if a program you don't trust can change the folder at the same
+time, serve it from an account that has nothing else.
 
 ## API
 

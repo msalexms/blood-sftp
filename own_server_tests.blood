@@ -87,6 +87,53 @@ test "nothing outside the folder can be reached" {
     }
 }
 
+test "links are followed only inside of the folder" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("sftp-own")?
+        defer dir.close_quiet()
+        let root = std.path.join(dir.path(), "root")
+        std.sys.Fs.make_dir_all(std.path.join(root, "in"))?
+        std.sys.Fs.write(std.path.join(dir.path(), "secret"), [1u8])?
+        std.sys.Fs.write(std.path.join(std.path.join(root, "in"), "a"), [2u8])?
+        // Windows only lets some users make them.
+        let can = try { std.sys.Fs.symlink("in", std.path.join(root, "way"))?; true } catch { _ => false }
+        if !can { return }
+        let link = near(root, "/")
+        defer std.sync.Shared.release_mutex<Near>(move link)
+        provide { Stream.Own(link) } {
+            let c = Client.connect()?
+            c.make_link("..", "/up")?
+            c.make_link(dir.path(), "/whole")?
+            c.make_link("../../secret", "/in/file")?
+            c.make_link("up", "/twice")?
+            c.make_link("round", "/round")?
+            for path in ["/up/secret", "/whole/secret", "/in/file", "/twice/secret", "/way/file"] {
+                assert code_of(try c.read_file(path, 9)) == FX_PERMISSION_DENIED
+            }
+            assert code_of(try c.read_file("/round", 9)) == FX_FAILURE
+            assert code_of(try { let _ = c.list_dir("/up")?; Vec.new<u8>() }) == FX_PERMISSION_DENIED
+            assert code_of(try { let _ = c.stat("/whole")?; Vec.new<u8>() }) == FX_PERMISSION_DENIED
+            assert code_of(try { c.write_file("/up/new", [3u8])?; Vec.new<u8>() }) == FX_PERMISSION_DENIED
+            assert code_of(try { c.make_dir("/whole/new")?; Vec.new<u8>() }) == FX_PERMISSION_DENIED
+            assert code_of(try { c.remove_file("/up/secret")?; Vec.new<u8>() }) == FX_PERMISSION_DENIED
+            assert code_of(try { c.rename("/in/a", "/up/a")?; Vec.new<u8>() }) == FX_PERMISSION_DENIED
+            // Those inside work, whichever way they are written.
+            assert c.read_file("/way/a", 9)?[0] == 2
+            c.make_link(std.path.join(root, "in"), "/there")?
+            assert c.read_file("/there/a", 9)?[0] == 2
+            c.make_link("../in/./a", "/in/again")?
+            assert c.read_file("/way/again", 9)?[0] == 2
+            // The links themselves can be seen, read, moved and taken away.
+            assert c.list_dir("/")?.len() == 7
+            assert c.read_link("/up")? == ".."
+            c.rename("/up", "/down")?
+            c.remove_file("/down")?
+            c.remove_file("/whole")?
+            assert std.sys.Fs.list(dir.path())?.len() == 2
+        }
+    }
+}
+
 priv fn send(mut s: Server, bytes: [u8]) -> Vec<u8> needs { std.sys.Fs } fails { SftpError } {
     let input = std.bytes.Bytes.new()
     let out = std.bytes.Bytes.new()
