@@ -88,7 +88,7 @@ It tells each change to `SyncWatch`, a service of your program, and unless you s
 only tells what it would do:
 
 ```blood
-layer sftp.SyncWatch.Printed: sftp.SyncWatch needs { std.sys.Stdio } {
+layer Printed: sftp.SyncWatch needs { std.sys.Stdio } {
     fn line(text: str) { std.sys.Stdio.eprintln(text) }
     fn stopped() -> bool { false }
 }
