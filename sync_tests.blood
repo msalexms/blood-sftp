@@ -1,0 +1,384 @@
+/// Syncs between two folders of this computer, one of them behind this library's server.
+namespace sftp
+
+priv struct Told {
+    lines: Vec<str> = []
+    /// Stops after this many lines, when not 0.
+    stop_at: u64 = 0
+}
+
+priv layer SyncWatch.Kept(told: std.sync.Shared<std.sync.Mutex<Told>>): SyncWatch {
+    fn line(text: str) { std.sync.Shared.with_mutex<Told, ()>(told, |mut t: Told| t.lines.push(text.clone())) }
+    fn stopped() -> bool { std.sync.Shared.with_mutex<Told, bool>(told, |mut t: Told| -> bool { t.stop_at > 0 && t.lines.len() >= t.stop_at }) }
+}
+
+priv fn outcome(mut c: Client, options: SyncOptions) -> str needs { Stream, SyncWatch, std.sys.Fs } {
+    try {
+        let r = sync(mut c, options)?
+        // Nothing stays unread, and the connection goes on.
+        assert c.early.is_empty() && !c.list_dir("/")?.is_empty()
+        "result ${r.problems} ${r.copied} ${r.bytes} ${r.deleted} ${r.same} ${r.links}"
+    } catch {
+        SftpError.Status { message, .. } => "failed: $message",
+        e => "broken: $e",
+    }
+}
+
+/// Runs a sync: its lines, and in the last one how it ended.
+priv fn synced(mut c: Client, options: SyncOptions, stop_at: u64) -> str needs { Stream, std.sys.Fs } {
+    let told = std.sync.Shared.new_mutex<Told>(Told { stop_at })
+    defer std.sync.Shared.release_mutex<Told>(move told)
+    let end = provide { SyncWatch.Kept(told) } { outcome(mut c, options) }
+    let lines = std.sync.Shared.with_mutex<Told, Vec<str>>(told, |mut t: Told| -> Vec<str> { t.lines.clone() })
+    lines.push(end)
+    std.text.join(lines, "\n")
+}
+
+priv struct Sides { here: str, there: str }
+
+priv fn two_sides(base: str) -> Sides needs { std.sys.Fs } fails { std.sys.IoError } {
+    let s = Sides { here: std.path.join(base, "here"), there: std.path.join(base, "there") }
+    std.sys.Fs.make_dir_all(s.here)?
+    std.sys.Fs.make_dir_all(local_path(s.there, "srv/app"))?
+    s
+}
+
+priv fn Sides.app(s: Sides) -> str { local_path(s.there, "srv/app") }
+
+priv fn put(root: str, rel: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = local_path(root, rel)
+    std.sys.Fs.make_dir_all(local_path(root, cut_name(rel).0))?
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn date(root: str, rel: str, seconds: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.set_times(local_path(root, rel), time_of(seconds), time_of(seconds))?
+}
+
+priv fn set_mode(root: str, rel: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(local_path(root, rel), .Read)?
+    defer std.sys.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+}
+
+/// Everything in a folder, with the text of its files: `a=hello d/ d/b=x`.
+priv fn all_of(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found = std.BTreeMap.new<str, str>()
+    let folders: Vec<str> = [""]
+    let next: u64 = 0
+    while next < folders.len() {
+        let inside = folders[next].clone()
+        next += 1
+        for e in std.sys.Fs.list(local_path(root, inside))? {
+            let rel = if inside.is_empty() { e.name.clone() } else { "$inside/${e.name}" }
+            let path = local_path(root, rel)
+            match std.sys.Fs.lstat(path)?.kind {
+                .Dir => {
+                    folders.push(rel.clone())
+                    found.insert(rel, "/")
+                },
+                .Symlink => found.insert(rel, "@"),
+                _ => {
+                    let text = std.text.from_utf8_lossy(std.sys.Fs.read(path)?)
+                    found.insert(rel, "=$text")
+                },
+            }
+        }
+    }
+    let out: Vec<str> = []
+    for e in found.entries_cloned() { out.push("${e.0}${e.1}") }
+    std.text.join(out, " ")
+}
+
+priv fn up(s: Sides) -> SyncOptions { SyncOptions { upload: true, local: s.here.clone(), remote: "/srv/app", dry_run: false, exclude: ["node_modules", "*.log"] } }
+priv fn down(s: Sides) -> SyncOptions { SyncOptions { upload: false, ..up(s) } }
+
+test "an upload copies what differs, and a dry run changes nothing" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("sftp-sync")?
+        defer dir.close_quiet()
+        let s = two_sides(dir.path())?
+        let link = near(s.there, "/")
+        defer std.sync.Shared.release_mutex<Near>(move link)
+        provide { Stream.Own(link) } {
+            let c = Client.connect()?
+            for f in [("a.txt", "hello"), ("sub/b.txt", "b"), ("x.log", "no"), ("node_modules/m.js", "no"), ("same", "s")] { put(s.here, f.0, f.1)? }
+            for f in [("a.txt", "old"), ("gone/deep/f", "x"), ("gone.txt", "x"), ("keep.log", "x"), ("half/k.log", "x"), ("same", "S")] { put(s.app(), f.0, f.1)? }
+            date(s.here, "same", 1000)?
+            let before = all_of(dir.path())?
+            // A dry run is what happens when nothing is said.
+            let dry = synced(mut c, SyncOptions { upload: true, local: s.here.clone(), remote: "/srv/app", delete: true, exclude: ["node_modules/", "*.log"] }, 0)
+            assert dry == "would create folder sub/\nwould upload a.txt (5 bytes, size differs)\nwould upload sub/b.txt (1 bytes, new)\nwould delete half/\nwould delete gone/deep/f\nwould delete gone/deep/\nwould delete gone.txt\nwould delete gone/\nDone: would upload 2 file(s), 6 bytes; would delete 5; 1 already the same; 0 problem(s)\nresult 0 2 6 5 1 0"
+            assert all_of(dir.path())? == before
+
+            let real = synced(mut c, SyncOptions { delete: true, ..up(s) }, 0)
+            assert real == "upload a.txt (5 bytes, size differs)\nupload sub/b.txt (1 bytes, new)\nkept half/ (not empty)\ndelete gone/deep/f\ndelete gone/deep/\ndelete gone.txt\ndelete gone/\nDone: upload 2 file(s), 6 bytes; delete 5; 1 already the same; 0 problem(s)\nresult 0 2 6 4 1 0"
+            assert all_of(s.app())? == "a.txt=hello half/ half/k.log=x keep.log=x same=S sub/ sub/b.txt=b"
+            // What was copied is not older than its original, so there is nothing left to do.
+            let again = synced(mut c, SyncOptions { delete: true, ..up(s) }, 0)
+            assert again.contains("Done: upload 0 file(s), 0 bytes; delete 1; 3 already the same; 0 problem(s)")
+        }
+    }
+}
+
+test "a download copies what differs, deletes the rest and leaves no partial files" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("sftp-sync")?
+        defer dir.close_quiet()
+        let s = two_sides(dir.path())?
+        let link = near(s.there, "/")
+        defer std.sync.Shared.release_mutex<Near>(move link)
+        provide { Stream.Own(link) } {
+            let c = Client.connect()?
+            for f in [("a", "new"), ("d/e/f", "x"), ("d/empty", ""), ("n.log", "no")] { put(s.app(), f.0, f.1)? }
+            // The folder isn't there yet, nor the one above it.
+            let into = local_path(s.here, "x/copy")
+            let made = synced(mut c, SyncOptions { local: into.clone(), ..down(s) }, 0)
+            assert made.ends_with("result 0 3 4 0 0 0")
+            assert all_of(into)? == "a=new d/ d/e/ d/e/f=x d/empty="
+            put(into, "a", "old")?
+            put(into, "z/z", "z")?
+            date(into, "a", 1000)?
+            let text = synced(mut c, SyncOptions { local: into.clone(), delete: true, ..down(s) }, 0)
+            assert text == "download a (3 bytes, newer)\ndelete z/z\ndelete z/\nDone: download 1 file(s), 3 bytes; delete 2; 2 already the same; 0 problem(s)\nresult 0 1 3 2 2 0"
+            assert all_of(into)? == "a=new d/ d/e/ d/e/f=x d/empty="
+        }
+    }
+}
+
+test "files of several pieces, both ways and compared" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("sftp-sync")?
+        defer dir.close_quiet()
+        let s = two_sides(dir.path())?
+        let link = near(s.there, "/")
+        defer std.sync.Shared.release_mutex<Near>(move link)
+        provide { Stream.Own(link) } {
+            let c = Client.connect()?
+            // Around the sizes in which local files are read.
+            for size in [LOCAL_PIECE - 1, LOCAL_PIECE, LOCAL_PIECE + 40000] {
+                let data = std.bytes.Bytes.new()
+                for i in 0..size { data.push_byte((i % 251).to_u8()) }
+                let mine = local_path(s.here, "big")
+                let theirs = local_path(s.app(), "big")
+                std.sys.Fs.write(mine, data.view_of().to_vec())?
+                assert synced(mut c, up(s), 0).contains("upload big ($size bytes, ")
+                assert std.bytes.eq(std.sys.Fs.read(theirs)?, data.view_of())
+                let check = SyncOptions { compare_content: true, ..up(s) }
+                assert synced(mut c, check, 0).ends_with("result 0 0 0 0 1 0")
+                // Only the last byte changes, and the date says nothing.
+                let last = data.view_of().to_vec()
+                last[size - 1] = 255
+                std.sys.Fs.write(theirs, last.clone())?
+                assert synced(mut c, up(s), 0).ends_with("result 0 0 0 0 1 0")
+                assert synced(mut c, SyncOptions { upload: false, ..check }, 0).starts_with("download big ($size bytes, content differs)\n")
+                assert std.bytes.eq(std.sys.Fs.read(mine)?, last)
+            }
+            assert all_of(s.there)?.starts_with("srv/ srv/app/ srv/app/big=") && std.sys.Fs.list(s.here)?.len() == 1
+        }
+    }
+}
+
+test "a missing remote folder is created, with those above it" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("sftp-sync")?
+        defer dir.close_quiet()
+        let s = two_sides(dir.path())?
+        let link = near(s.there, "/")
+        defer std.sync.Shared.release_mutex<Near>(move link)
+        provide { Stream.Own(link) } {
+            let c = Client.connect()?
+            put(s.here, "a", "1")?
+            assert synced(mut c, SyncOptions { remote: "/new/one", ..up(s) }, 0).ends_with("result 0 1 1 0 0 0")
+            assert synced(mut c, SyncOptions { remote: " ~/two ", dry_run: true, ..up(s) }, 0).starts_with("would upload a (1 bytes, new)\n")
+            assert all_of(s.there)? == "new/ new/one/ new/one/a=1 srv/ srv/app/"
+            assert synced(mut c, SyncOptions { remote: "~/two", ..up(s) }, 0).ends_with("result 0 1 1 0 0 0")
+            assert synced(mut c, SyncOptions { remote: "~", ..up(s) }, 0).ends_with("result 0 1 1 0 0 0")
+            assert all_of(s.there)? == "a=1 new/ new/one/ new/one/a=1 srv/ srv/app/ two/ two/a=1"
+        }
+    }
+}
+
+test "what a sync refuses" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("sftp-sync")?
+        defer dir.close_quiet()
+        let s = two_sides(dir.path())?
+        let link = near(s.there, "/")
+        defer std.sync.Shared.release_mutex<Near>(move link)
+        provide { Stream.Own(link) } {
+            let c = Client.connect()?
+            put(s.app(), "a", "1")?
+            put(s.here, "folder/empty/x.log", "1")?
+            put(dir.path(), "file", "1")?
+            let before = all_of(dir.path())?
+            let gone = local_path(s.here, "nope")
+            let file = local_path(dir.path(), "file")
+            let whole = if std.os.target() == .Windows { "C:\\" } else { "/" }
+            let drive = "delete is not allowed on a whole drive or file system"
+            for bad in [
+                (SyncOptions { remote: "  ", ..up(s) }, "remote_path is empty"),
+                (SyncOptions { local: "here", ..up(s) }, "local_path must be an absolute path"),
+                (SyncOptions { local: "", ..up(s) }, "local_path must be an absolute path"),
+                (SyncOptions { local: gone.clone(), ..up(s) }, "'$gone' is not a folder on this PC"),
+                (SyncOptions { local: file.clone(), ..up(s) }, "'$file' is not a folder on this PC"),
+                (SyncOptions { local: file.clone(), ..down(s) }, "'$file' exists and is not a folder"),
+                (SyncOptions { remote: "/nope", ..down(s) }, "'/nope' is not a folder on the server"),
+                (SyncOptions { remote: "/", delete: true, ..up(s) }, drive.clone()),
+                (SyncOptions { remote: "~", delete: true, dry_run: true, ..up(s) }, drive.clone()),
+                (SyncOptions { remote: "/srv/..", delete: true, ..up(s) }, drive.clone()),
+                (SyncOptions { local: whole.clone(), delete: true, ..down(s) }, drive.clone()),
+                (SyncOptions { local: "${whole}a/..", delete: true, dry_run: true, ..down(s) }, drive.clone()),
+                (SyncOptions { delete: true, ..up(s) }, "The source has no files: refusing to delete everything on the other side"),
+                (SyncOptions { delete: true, dry_run: true, ..up(s) }, "The source has no files: refusing to delete everything on the other side"),
+            ] {
+                let text = synced(mut c, bad.0, 0)
+                assert text == "failed: ${bad.1}"
+            }
+            assert synced(mut c, SyncOptions { remote: "/srv/app/a", ..up(s) }, 0).starts_with("failed: ")
+            assert all_of(dir.path())? == before
+        }
+    }
+}
+
+test "a file against a folder is a problem, and then nothing is deleted" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("sftp-sync")?
+        defer dir.close_quiet()
+        let s = two_sides(dir.path())?
+        let link = near(s.there, "/")
+        defer std.sync.Shared.release_mutex<Near>(move link)
+        provide { Stream.Own(link) } {
+            let c = Client.connect()?
+            for f in [("x/in/a", "1"), ("y", "1"), ("z", "1")] { put(s.here, f.0, f.1)? }
+            for f in [("x", "2"), ("y/b", "2"), ("extra", "2")] { put(s.app(), f.0, f.1)? }
+            let why = "a file on one side and a folder on the other"
+            let end = "Nothing was deleted, because some files could not be copied\nDone:"
+            let text = synced(mut c, SyncOptions { delete: true, ..up(s) }, 0)
+            assert text == "error x: $why\nerror y: $why\nupload z (1 bytes, new)\n$end upload 1 file(s), 1 bytes; delete 1; 0 already the same; 2 problem(s)\nresult 2 1 1 0 0 0"
+            assert all_of(s.app())? == "extra=2 x=2 y/ y/b=2 z=1"
+            let back = synced(mut c, SyncOptions { delete: true, ..down(s) }, 0)
+            assert back == "error x: $why\nerror y: $why\ndownload extra (1 bytes, new)\nDone: download 1 file(s), 1 bytes; delete 0; 1 already the same; 2 problem(s)\nresult 2 1 1 0 1 0"
+            assert all_of(s.here)? == "extra=2 x/ x/in/ x/in/a=1 y=1 z=1"
+        }
+    }
+}
+
+test "a copy that fails leaves the old file, and then nothing is deleted" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("sftp-sync")?
+        defer dir.close_quiet()
+        let s = two_sides(dir.path())?
+        let link = near(s.there, "/")
+        defer std.sync.Shared.release_mutex<Near>(move link)
+        provide { Stream.Own(link) } {
+            let c = Client.connect()?
+            for f in ["a", "b"] { put(s.here, f, "new")? }
+            for f in ["a", "old"] { put(s.app(), f, "x")? }
+            set_mode(s.app(), "a", 0o400)?
+            let text = synced(mut c, SyncOptions { delete: true, ..up(s) }, 0)
+            set_mode(s.app(), "a", 0o600)?
+            assert text.starts_with("error a: ") && text.contains("\nupload b (3 bytes, new)\nNothing was deleted, because some files could not be copied\nDone:")
+            assert text.ends_with("; 1 problem(s)\nresult 1 1 3 0 0 0")
+            assert all_of(s.app())? == "a=x b=new old=x"
+        }
+    }
+}
+
+test "on Windows, a file whose name changed its capital letters is not deleted" {
+    if std.os.target() != .Windows { return }
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("sftp-sync")?
+        defer dir.close_quiet()
+        let s = two_sides(dir.path())?
+        let link = near(s.there, "/")
+        defer std.sync.Shared.release_mutex<Near>(move link)
+        provide { Stream.Own(link) } {
+            let c = Client.connect()?
+            put(s.app(), "Readme", "new")?
+            put(s.here, "README", "x")?
+            assert synced(mut c, SyncOptions { delete: true, ..down(s) }, 0).ends_with("result 0 1 3 0 0 0")
+            assert std.text.lower(all_of(s.here)?) == "readme=new"
+        }
+    }
+}
+
+test "a stop ends between files" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("sftp-sync")?
+        defer dir.close_quiet()
+        let s = two_sides(dir.path())?
+        let link = near(s.there, "/")
+        defer std.sync.Shared.release_mutex<Near>(move link)
+        provide { Stream.Own(link) } {
+            let c = Client.connect()?
+            for f in ["a", "b", "c"] { put(s.here, f, f)? }
+            put(s.app(), "old", "x")?
+            assert synced(mut c, SyncOptions { delete: true, ..up(s) }, 2) == "upload a (1 bytes, new)\nupload b (1 bytes, new)\nfailed: Stopped"
+            assert all_of(s.app())? == "a=a b=b old=x"
+            assert synced(mut c, SyncOptions { delete: true, ..up(s) }, 1) == "upload c (1 bytes, new)\nfailed: Stopped"
+            assert all_of(s.app())? == "a=a b=b c=c old=x"
+        }
+    }
+}
+
+test "links are skipped, with what is behind them" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("sftp-sync")?
+        defer dir.close_quiet()
+        let s = two_sides(dir.path())?
+        let link = near(s.there, "/")
+        defer std.sync.Shared.release_mutex<Near>(move link)
+        provide { Stream.Own(link) } {
+            let c = Client.connect()?
+            put(dir.path(), "out/secret", "1")?
+            // Windows only lets some users make them.
+            let can = try { std.sys.Fs.symlink(local_path(dir.path(), "out"), local_path(s.here, "l"))?; true } catch { _ => false }
+            if !can { return }
+            std.sys.Fs.symlink("nowhere", local_path(s.here, "m"))?
+            put(s.here, "a", "1")?
+            put(s.app(), "l/secret", "keep")?
+            put(s.app(), "m", "keep")?
+            let text = synced(mut c, SyncOptions { delete: true, ..up(s) }, 0)
+            assert text.contains("upload a (1 bytes, new)\nskipped 2 symbolic link(s): ") && text.ends_with("result 0 1 1 0 0 2")
+            assert all_of(s.app())? == "a=1 l/ l/secret=keep m=keep"
+            // The other way, nothing is written through them.
+            put(s.app(), "l/new", "2")?
+            assert synced(mut c, SyncOptions { delete: true, ..down(s) }, 0).ends_with("result 0 0 0 0 1 2")
+            assert all_of(local_path(dir.path(), "out"))? == "secret=1"
+            assert all_of(s.here)? == "a=1 l@ m@"
+        }
+    }
+}
+
+test "on Linux: permissions stay, and odd files and names are problems" {
+    if std.os.target() != .Linux { return }
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("sftp-sync")?
+        defer dir.close_quiet()
+        let s = two_sides(dir.path())?
+        let link = near(s.there, "/")
+        defer std.sync.Shared.release_mutex<Near>(move link)
+        provide { Stream.Own(link) } {
+            let c = Client.connect()?
+            put(s.here, "run", "old")?
+            put(s.app(), "run", "newer")?
+            set_mode(s.here, "run", 0o500)?
+            assert synced(mut c, down(s), 0).ends_with("result 0 1 5 0 0 0")
+            assert std.sys.Fs.lstat(local_path(s.here, "run"))?.mode.to_u32() & 0o777 == 0o500
+            assert all_of(s.here)? == "run=newer"
+
+            // A name with `\` can't go up, and one from the server ends the sync unless it is excluded.
+            put(s.here, "a\\b", "1")?
+            put(s.app(), "old", "1")?
+            let text = synced(mut c, SyncOptions { delete: true, ..up(s) }, 0)
+            assert text.starts_with("error a\\b: not a name for a file on the server\nNothing was deleted")
+            put(s.app(), "nul", "1")?
+            assert synced(mut c, down(s), 0) == "failed: invalid entry name: \"nul\""
+            assert synced(mut c, SyncOptions { exclude: ["nul"], ..down(s) }, 0).ends_with("result 0 1 1 0 1 0")
+            put(s.app(), "c\\d", "1")?
+            assert synced(mut c, SyncOptions { exclude: ["*"], ..down(s) }, 0) == "failed: invalid entry name: \"c\\\\d\""
+            assert synced(mut c, up(s), 0) == "failed: invalid entry name: \"c\\\\d\""
+        }
+    }
+}

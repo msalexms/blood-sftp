@@ -112,6 +112,8 @@ priv struct Transfer {
     part: str = ""
     /// Whether the file on the server is ours, to remove if this fails.
     made: bool = false
+    /// A download takes the place of the local file with its name, and its permissions.
+    replace: bool = false
 }
 
 /// Local files are read and written in pieces of this size, opening them each time: a handle kept
@@ -224,14 +226,17 @@ pub fn Batch.cancel(mut b: Batch, mut c: Client) needs { Stream, std.sys.Fs } {
 
 /// Notes a failure and counts the item as finished.
 priv fn Batch.problem(mut b: Batch, path: str, message: str) {
-    let line = std.bytes.of_str("$path: $message")
-    // Names and messages come from the server: they can't break the line or reach a terminal.
+    b.failed.push(one_line("$path: $message"))
+    b.items += 1
+}
+
+/// Names and messages come from the server: they can't break the line or reach a terminal.
+priv fn one_line(text: str) -> str {
     let clean = std.bytes.Bytes.new()
-    for x in line {
+    for x in std.bytes.of_str(text) {
         clean.push_byte(if x < 32 || x == 127 { ' ' } else { x })
     }
-    b.failed.push(std.text.from_utf8_lossy(clean.view_of()))
-    b.items += 1
+    std.text.from_utf8_lossy(clean.view_of())
 }
 
 /// Why an item can't be done, told as the server would.
@@ -507,6 +512,10 @@ priv fn Transfer.to_local(mut t: Transfer, mut c: Client) -> bool needs { Stream
     let from = t.work.from.clone()
     if t.part.is_empty() {
         t.part = try { new_part(t.work.dir, t.work.name)? } catch { e => fail local_error(e, from) }
+        if t.replace {
+            // From the start, so that nobody else reads it meanwhile.
+            try { keep_mode(std.path.join(t.work.dir, t.work.name), t.part, 0o600)? } catch { e => fail local_error(e, from) }
+        }
     }
     let got = t.down[0].poll(mut c)?
     t.held.push_bytes(got.view_of())
@@ -520,7 +529,13 @@ priv fn Transfer.to_local(mut t: Transfer, mut c: Client) -> bool needs { Stream
     if over {
         take(mut t.down, 0)?.finish(mut c)?
         try {
-            std.sys.Fs.rename(t.part, free_path(t.work.dir, t.work.name)?)?
+            if t.replace {
+                let to = std.path.join(t.work.dir, t.work.name)
+                keep_mode(to, t.part, 0)?
+                std.sys.Fs.rename(t.part, to)?
+            } else {
+                std.sys.Fs.rename(t.part, free_path(t.work.dir, t.work.name)?)?
+            }
         } catch { e => fail local_error(e, from) }
     }
     over
@@ -654,6 +669,47 @@ priv fn Transfer.abort(mut t: Transfer, mut c: Client) needs { Stream, std.sys.F
     }
 }
 
+/// Copies one file over what there is, waiting until it ends, and says how many bytes it had. `to` is
+/// a folder and `name`. A download replaces the old file once it is whole. An upload is written in
+/// its place, so that the file keeps its owner and permissions, and is removed when it fails half way.
+priv fn copy_over(mut c: Client, op: Op, from: str, to_dir: str, name: str) -> u64 needs { Stream, std.sys.Fs } fails { SftpError } {
+    let t = Transfer {
+        work: Work { op, from: from.clone(), name: name.clone(), dir: to_dir.clone(), to: join(to_dir, name) },
+        held: std.bytes.Bytes.new(), replace: true,
+    }
+    try {
+        if op == .Upload {
+            // Read first, so that a file that can't be read leaves the one on the server as it was.
+            t.read_local()?
+            t.up.push(c.upload(t.work.to)?)
+            t.made = true
+        } else {
+            t.down.push(c.download(from)?)
+        }
+        loop {
+            let before = t.moved
+            if t.advance(mut c)? { break }
+            // `advance` never waits, and here there is nothing else to do.
+            if t.moved == before && t.is_waiting() { wait_more(mut c)? }
+        }
+    } catch { e => { t.abort(mut c); fail e } }
+    t.moved
+}
+
+/// Whether some answer is still on its way.
+priv fn Transfer.is_waiting(t: Transfer) -> bool {
+    for d in t.down { if !d.pieces.is_empty() { return true } }
+    for u in t.up { if !u.is_idle() { return true } }
+    false
+}
+
+/// Waits until something else arrives. Only when an answer is still on its way.
+priv fn wait_more(mut c: Client) needs { Stream } fails { SftpError } {
+    if Stream.read_some(mut c.rx)? == 0 {
+        fail SftpError.Transport { message: "connection closed" }
+    }
+}
+
 /// Opens a file for an upload that must not exist yet.
 priv fn open_new(mut c: Client, path: str, attrs: Attrs) -> Upload needs { Stream } fails { SftpError } {
     try { c.upload_with(path, FXF_CREAT | FXF_EXCL, attrs)? } catch { e => fail about(e, path) }
@@ -705,6 +761,18 @@ priv fn new_part(dir: str, name: str) -> str needs { std.sys.Fs } fails { std.sy
     let path = free_path(dir, "$name.part")?
     std.sys.Fs.close(std.sys.Fs.open(path, .CreateNew)?)?
     path
+}
+
+/// Gives `part` the permissions of the file `old`, if there is one, and `more`. Windows has none of these.
+priv fn keep_mode(old: str, part: str, more: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let mode = try { std.sys.Fs.lstat(old)?.mode.to_u32() } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return,
+        e => fail e,
+    }
+    if std.os.target() == .Windows || mode == 0 { return }
+    let fd = std.sys.Fs.open(part, .WriteOnlyNoFollow)?
+    defer std.sys.close_quiet(move fd)
+    std.sys.set_file_mode(fd, (mode & 0o777) | more)?
 }
 
 /// Writes at `at` in a file that must still be there.

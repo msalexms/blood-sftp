@@ -1,0 +1,394 @@
+/// One-way folder sync, in the spirit of `rsync`: only what differs is copied. `sync_plan.blood`
+/// decides what to do; here the folders are read and the plan is carried out.
+namespace sftp
+
+pub struct SyncOptions {
+    /// From this computer to the server; if not, the other way.
+    upload: bool
+    /// A whole path of this computer.
+    local: str
+    /// `~`, `~/x` and paths that don't start with `/` are in the home folder.
+    remote: str
+    /// Only tell what would be done.
+    dry_run: bool = true
+    /// Remove from the destination what the source doesn't have. Nothing is removed when some file
+    /// could not be copied, and it is refused for a whole drive or a source without files.
+    delete: bool = false
+    /// For files of the same size, compare what they hold instead of their dates.
+    compare_content: bool = false
+    /// Names (`*.log`) or paths from the root (`build/*`) to leave alone on both sides. `*` and `?`
+    /// don't go past a `/`.
+    exclude: Vec<str> = []
+}
+
+/// How a sync ended. After a dry run, the numbers are what would be done.
+pub struct SyncResult {
+    /// What could not be copied or deleted, each with its line.
+    problems: u64
+    copied: u64
+    bytes: u64
+    deleted: u64
+    /// Files that were already the same.
+    same: u64
+    /// Symbolic links, which are skipped.
+    links: u64
+}
+
+/// Whoever is waiting for a sync.
+pub service SyncWatch {
+    /// What was just done, or would be, in one line without its end.
+    fn line(text: str)
+    /// Whether to stop. A file that is being copied is finished first.
+    fn stopped() -> bool
+}
+
+/// What a folder holds, at any depth.
+priv struct Scan {
+    tree: std.BTreeMap<str, Item>
+    links: Vec<str> = []
+    /// What can't be synced.
+    bad: Vec<Change> = []
+}
+
+/// Makes one folder like the other, telling `SyncWatch` each change. A file that fails is a line and
+/// a problem, and the rest goes on. It fails when it can't start, when the connection is lost, or
+/// with the message `Stopped`.
+///
+/// Dates and permissions are not copied: a new file has the date of its copy, so it isn't older than
+/// its original.
+pub fn sync(mut c: Client, options: SyncOptions) -> SyncResult needs { Stream, SyncWatch, std.sys.Fs } fails { SftpError } {
+    let upload = options.upload
+    let local = options.local.clone()
+    let remote = remote_root(mut c, options.remote.trim().clone())?
+    if !is_whole_path(local) {
+        fail refused("local_path must be an absolute path")
+    }
+    if options.delete && (if upload { is_remote_drive(remote) } else { is_local_drive(local) }) {
+        fail refused("delete is not allowed on a whole drive or file system")
+    }
+
+    // The source must be there; a missing destination is created.
+    let local_there = is_local_dir(local)
+    let first = list_root(mut c, remote)?
+    let remote_there = first.is_some()
+    if upload && !local_there {
+        fail refused("'$local' is not a folder on this PC")
+    }
+    if !upload && !remote_there {
+        fail refused("'$remote' is not a folder on the server")
+    }
+    if !local_there && (try { std.sys.Fs.exists(local)? } catch { e => fail local_error(e, local) }) {
+        fail refused("'$local' exists and is not a folder")
+    }
+    let locals = if local_there { scan_local(local, options.exclude, upload)? } else { Scan { tree: std.BTreeMap.new<str, Item>() } }
+    let remotes = if first is .Some(entries) {
+        scan_remote(mut c, remote, entries, options.exclude, !upload)?
+    } else { Scan { tree: std.BTreeMap.new<str, Item>() } }
+
+    let result = SyncResult { problems: 0, copied: 0, bytes: 0, deleted: 0, same: 0, links: 0 }
+    let links = locals.links.clone()
+    for rel in remotes.links { links.push(rel.clone()) }
+    result.links = links.len()
+    let untouched = links.clone()
+    for bad in locals.bad {
+        untouched.push(bad.rel.clone())
+        result.trouble(bad.rel, bad.why)
+    }
+    let one_case = if upload { starts_with_drive(remote) } else { std.os.target() != .Linux }
+    let plan = if upload {
+        make_plan(locals.tree, remotes.tree, untouched, options.compare_content, options.delete, one_case)
+    } else {
+        make_plan(remotes.tree, locals.tree, untouched, options.compare_content, options.delete, one_case)
+    }
+    for bad in plan.conflicts { result.trouble(bad.rel, bad.why) }
+    result.same = plan.same
+    for file in plan.compare {
+        stop_point()?
+        if c.same_content(local_path(local, file.rel), join(remote, file.rel))? { result.same += 1 } else { plan.copies.push(file.clone()) }
+    }
+    stop_point()?
+    if options.delete && !has_files(if upload { locals.tree } else { remotes.tree }) {
+        fail refused("The source has no files: refusing to delete everything on the other side")
+    }
+
+    let verb: str = if upload { "upload" } else { "download" }
+    let total: u64 = 0
+    for file in plan.copies { total += file.size }
+    if options.dry_run {
+        for rel in plan.dirs { say("would create folder $rel/") }
+        for file in plan.copies { say("would $verb ${file.rel} (${file.size} bytes, ${file.why})") }
+        for extra in plan.extras { say("would delete ${extra.rel}${slash(extra.dir)}") }
+        result.copied = plan.copies.len()
+        result.bytes = total
+        result.deleted = plan.extras.len()
+    } else {
+        make_folders(mut c, options, remote, remote_there, plan.dirs)?
+        for file in plan.copies {
+            stop_point()?
+            try {
+                let place = cut_name(file.rel)
+                let bytes = if upload {
+                    copy_over(mut c, .Upload, local_path(local, file.rel), if place.0.is_empty() { remote } else { join(remote, place.0) }, place.1)?
+                } else {
+                    copy_over(mut c, .Download, join(remote, file.rel), local_path(local, place.0), place.1)?
+                }
+                result.copied += 1
+                result.bytes += bytes
+                say("$verb ${file.rel} ($bytes bytes, ${file.why})")
+            } catch {
+                SftpError.Status { message, .. } => result.trouble(file.rel, message),
+                e => fail e,
+            }
+        }
+        stop_point()?
+        if result.problems > 0 && !plan.extras.is_empty() {
+            say("Nothing was deleted, because some files could not be copied")
+        } else {
+            for extra in plan.extras {
+                stop_point()?
+                try {
+                    c.drop_extra(upload, local, remote, extra)?
+                    result.deleted += 1
+                    say("delete ${extra.rel}${slash(extra.dir)}")
+                } catch {
+                    SftpError.Status { message, .. } => {
+                        if extra.dir {
+                            // It holds something excluded or a link.
+                            say("kept ${extra.rel}/ (not empty)")
+                        } else {
+                            result.trouble(extra.rel, message)
+                        }
+                    },
+                    e => fail e,
+                }
+            }
+        }
+    }
+    if !links.is_empty() {
+        let shown = links[0..std.num.min(links.len(), 20)].to_vec()
+        say("skipped ${links.len()} symbolic link(s): ${std.text.join(shown, ", ")}")
+    }
+    let would: str = if options.dry_run { "would " } else { "" }
+    say("Done: $would$verb ${plan.copies.len()} file(s), $total bytes; ${would}delete ${plan.extras.len()}; ${result.same} already the same; ${result.problems} problem(s)")
+    result
+}
+
+priv fn say(text: str) needs { SyncWatch } { SyncWatch.line(one_line(text)) }
+
+priv fn SyncResult.trouble(mut r: SyncResult, rel: str, why: str) needs { SyncWatch } {
+    r.problems += 1
+    say("error $rel: $why")
+}
+
+priv fn slash(dir: bool) -> str { if dir { "/" } else { "" } }
+
+priv fn stop_point() needs { SyncWatch } fails { SftpError } {
+    if SyncWatch.stopped() { fail refused("Stopped") }
+}
+
+// Where the two folders are.
+
+priv fn remote_root(mut c: Client, given: str) -> str needs { Stream } fails { SftpError } {
+    if given.is_empty() { fail refused("remote_path is empty") }
+    // SFTP has no `~`, but relative paths start at the home folder.
+    if given == "~" || given == "~/" { return c.realpath(".")? }
+    let path = if given.starts_with("~/") { given[2..given.len()].clone() } else { given.clone() }
+    try { c.realpath(path)? } catch {
+        // Some servers only know the paths that exist.
+        SftpError.Status { .. } => path,
+        e => fail e,
+    }
+}
+
+priv fn is_whole_path(path: str) -> bool {
+    match std.path.host_flavor() {
+        .Windows => std.path.is_fully_qualified_win(path),
+        .Posix => std.path.is_abs_in(.Posix, path),
+    }
+}
+
+/// `/`, or a drive as Windows servers write it (`/C:/`). A `..` still there can lead to either.
+priv fn is_remote_drive(path: str) -> bool {
+    let names: u64 = 0
+    for part in std.path.normalize(path).split("/") {
+        if part == ".." { return true }
+        if !part.is_empty() && part != "." { names += 1 }
+    }
+    names == 0 || (names == 1 && starts_with_drive(path))
+}
+
+/// Whether a path of the server starts as `/C:`, which only Windows has.
+priv fn starts_with_drive(path: str) -> bool {
+    let at: u64 = 0
+    while at < path.len() && path.byte(at) == '/' { at += 1 }
+    if path.len() < at + 2 || path.byte(at + 1) != ':' { return false }
+    let letter = std.text.ascii_lower(path.byte(at))
+    letter >= 'a' && letter <= 'z' && (path.len() == at + 2 || path.byte(at + 2) == '/')
+}
+
+priv fn is_local_drive(path: str) -> bool needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    // Also through a link to one.
+    let real = try { std.sys.Fs.resolve(path)? } catch { _ => path.clone() }
+    std.path.is_root_in(flavor, std.path.normalize_in(flavor, path)) || std.path.is_root_in(flavor, real)
+}
+
+priv fn is_local_dir(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind == .Dir } catch { _ => false }
+}
+
+/// What the remote folder holds, or `.None` when it isn't there. A folder that is there and can't be
+/// read is a failure: it must not look like one to fill in or, with `delete`, to empty.
+priv fn list_root(mut c: Client, path: str) -> Option<Vec<Entry>> needs { Stream } fails { SftpError } {
+    try { .Some(c.list_dir(path)?) } catch {
+        SftpError.Status { code, message } => {
+            if c.is_there(path)? { fail SftpError.Status { code, message } }
+            .None
+        },
+        e => fail e,
+    }
+}
+
+priv fn Client.is_there(mut c: Client, path: str) -> bool needs { Stream } fails { SftpError } {
+    try { let _ = c.stat(path)?; true } catch {
+        SftpError.Status { .. } => false,
+        e => fail e,
+    }
+}
+
+priv fn local_path(root: str, rel: str) -> str {
+    let out = root.clone()
+    for part in rel.split("/") {
+        if !part.is_empty() { out = std.path.join_in(std.path.host_flavor(), out, part) }
+    }
+    out
+}
+
+// Reading them.
+
+/// `source` is whether what is found is to be copied, and not only compared.
+priv fn scan_local(root: str, exclude: [str], source: bool) -> Scan needs { std.sys.Fs, SyncWatch } fails { SftpError } {
+    let out = Scan { tree: std.BTreeMap.new<str, Item>() }
+    let waiting: Vec<str> = [""]
+    while !waiting.is_empty() {
+        stop_point()?
+        let last = waiting.len() - 1
+        let inside = take(mut waiting, last)?
+        let dir = local_path(root, inside)
+        let all = try { std.sys.Fs.list_lossless(dir)? } catch { e => fail refused("Cannot read '$dir': ${e.kind.message()}") }
+        if source && !all.invalid.is_empty() {
+            out.bad.push(Change { rel: if inside.is_empty() { "." } else { inside.clone() }, why: "a file inside has a name that is not UTF-8" })
+        }
+        for e in all.entries {
+            let rel = if inside.is_empty() { e.name.clone() } else { "$inside/${e.name}" }
+            if is_excluded(rel, exclude) { continue }
+            let path = std.path.join_in(std.path.host_flavor(), dir, e.name)
+            let st = try { std.sys.Fs.lstat(path)? } catch {
+                std.sys.IoError { kind: .NotFound, .. } => continue,
+                e => fail refused("Cannot read '$path': ${e.kind.message()}"),
+            }
+            if st.kind == .Symlink {
+                out.links.push(rel)
+                continue
+            }
+            if source && !is_safe_name(e.name) {
+                out.bad.push(Change { rel, why: "not a name for a file on the server" })
+                continue
+            }
+            if st.kind == .Dir { waiting.push(rel.clone()) }
+            let kind: Kind = match st.kind { .File => .File, .Dir => .Dir, _ => .Other }
+            out.tree.insert(rel, Item { kind, size: st.len, modified: std.num.max(st.modified.ns / 1000000000, 0).to_u64() })
+        }
+    }
+    out
+}
+
+/// `first` is what `root` holds. A name that isn't one ends the sync before anything is changed, and
+/// `to_disk` also one that Windows doesn't take, unless it is excluded.
+priv fn scan_remote(mut c: Client, root: str, first: [Entry], exclude: [str], to_disk: bool) -> Scan needs { Stream, SyncWatch } fails { SftpError } {
+    let out = Scan { tree: std.BTreeMap.new<str, Item>() }
+    let waiting: Vec<str> = [""]
+    while !waiting.is_empty() {
+        stop_point()?
+        let last = waiting.len() - 1
+        let inside = take(mut waiting, last)?
+        let entries = if inside.is_empty() { first.to_vec() } else { c.list_dir(join(root, inside))? }
+        for e in entries {
+            if !is_safe_name(e.name) { fail refused("invalid entry name: ${std.json.encode(e.name)}") }
+            let rel = if inside.is_empty() { e.name.clone() } else { "$inside/${e.name}" }
+            if is_excluded(rel, exclude) { continue }
+            if to_disk && !is_safe_local_name(e.name) { fail refused("invalid entry name: ${std.json.encode(e.name)}") }
+            // Some servers list only names.
+            let attrs = if e.attrs.permissions.is_some() { e.attrs.clone() } else { c.lstat(e.path)? }
+            if attrs.is_symlink() {
+                out.links.push(rel)
+                continue
+            }
+            if attrs.is_dir() { waiting.push(rel.clone()) }
+            let kind: Kind = if attrs.is_dir() { .Dir } else if type_of(attrs) == 0x8000 || type_of(attrs) == 0 { .File } else { .Other }
+            out.tree.insert(rel, Item { kind, size: attrs.size ?? 0, modified: (attrs.modified ?? 0).to_u64() })
+        }
+    }
+    out
+}
+
+/// Whether both files hold the same, up to their ends.
+priv fn Client.same_content(mut c: Client, local: str, remote: str) -> bool needs { Stream, std.sys.Fs } fails { SftpError } {
+    let down = c.download(remote)?
+    let same = try { c.compare_rest(mut down, local)? } catch { e => { let _ = try down.finish(mut c); fail e } }
+    down.finish(mut c)?
+    same
+}
+
+priv fn Client.compare_rest(mut c: Client, mut down: Download, local: str) -> bool needs { Stream, std.sys.Fs } fails { SftpError } {
+    let ours = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let ended: bool = false
+    loop {
+        let theirs = down.poll(mut c)?
+        while !ended && ours.len() <= theirs.len() {
+            let more = try { read_piece(local, at)? } catch { e => fail local_error(e, "") }
+            at += more.len()
+            ended = more.len() < LOCAL_PIECE
+            ours.push_bytes(more.view_of())
+        }
+        if ours.len() < theirs.len() || !std.bytes.eq(ours.view_range(0, theirs.len()), theirs.view_of()) { return false }
+        ours.consume(theirs.len())
+        if down.is_done() { return ours.is_empty() }
+        if theirs.is_empty() { wait_more(mut c)? }
+    }
+}
+
+// Changing the destination.
+
+priv fn make_folders(mut c: Client, options: SyncOptions, remote: str, remote_there: bool, dirs: [str]) needs { Stream, std.sys.Fs } fails { SftpError } {
+    if options.upload {
+        if !remote_there {
+            let at: str = if remote.starts_with("/") { "/" } else { "" }
+            for part in remote.split("/") {
+                if part.is_empty() { continue }
+                at = if at.is_empty() { part.clone() } else { join(at, part) }
+                if !c.is_there(at)? { try { c.make_dir(at)? } catch { e => fail about(e, at) } }
+            }
+        }
+        for rel in dirs {
+            let path = join(remote, rel)
+            try { c.make_dir(path)? } catch { e => fail about(e, path) }
+        }
+        return
+    }
+    try {
+        std.sys.Fs.make_dir_all(options.local)?
+        for rel in dirs { std.sys.Fs.make_dir_all(local_path(options.local, rel))? }
+    } catch { e => fail local_error(e, "") }
+}
+
+priv fn Client.drop_extra(mut c: Client, upload: bool, local: str, remote: str, extra: Extra) needs { Stream, std.sys.Fs } fails { SftpError } {
+    if upload {
+        let path = join(remote, extra.rel)
+        if extra.dir { c.remove_dir(path)? } else { c.remove_file(path)? }
+        return
+    }
+    let path = local_path(local, extra.rel)
+    try { std.sys.Fs.remove(path)? } catch { e => fail local_error(e, path) }
+}

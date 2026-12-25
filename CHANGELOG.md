@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.12.0
+
+- `sync` makes a folder like another over SFTP, in either direction, in the spirit of `rsync`: only what
+  is missing, has another size or is newer is copied. It can compare contents, delete what the source
+  doesn't have, leave names out, and by default only tells what it would do.
+- `SyncWatch` is the service that gets each line of a sync and can stop it.
+
 ## 0.11.1
 
 - **Security**: `Server` followed symbolic links out of its folder, and a client could make one: it could

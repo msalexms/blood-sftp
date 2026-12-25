@@ -18,6 +18,7 @@ Requires Blood 0.0.19. Blood is pre-alpha, so expect this library to change with
 - Every request of the SFTP version 3 draft, as a client and as a server.
 - Downloads and uploads in steps that never wait, with several requests in flight.
 - `Batch`: copy, move, remove, change modes, download and upload whole folders, with progress and `cancel`.
+- `sync`: makes a folder like another, in either direction, copying only what differs.
 - OpenSSH extensions: rename over a file, hard links, `fsync`, free space and copies that stay on the server.
 - A server for one folder, over any connection.
 - Names from a server are checked before they become local files.
@@ -28,11 +29,11 @@ In your `package.blood`:
 
 ```blood
 deps: [
-    Dep { name: "sftp", source: .Git { url: "https://github.com/msalexms/blood-sftp", tag: "v0.11.1" }, caps: [.Env, .Fs], allow_ffi: true }
+    Dep { name: "sftp", source: .Git { url: "https://github.com/msalexms/blood-sftp", tag: "v0.12.0" }, caps: [.Env, .Fs], allow_ffi: true }
 ]
 ```
 
-Then run `blood pkg lock`. `.Fs` is only for `Batch` and `Server`, which read and write local files.
+Then run `blood pkg lock`. `.Fs` is only for `Batch`, `sync` and `Server`, which read and write local files.
 The dependency needs `allow_ffi: true` for the system functions listed in its `package.blood`.
 
 ## Quick start
@@ -79,6 +80,42 @@ fn move_in(mut server: sftp.Client) needs { sftp.Stream, std.sys.Fs, std.sys.Std
   For `Move` it is a problem.
 - Copies stay on the server when it has `copy-data`, as OpenSSH 9.0 and later do. Otherwise they go
   through your program.
+
+### A folder like another
+
+`sync` copies one way, from this computer or to it, only what is missing, has another size or is newer.
+It tells each change to `SyncWatch`, a service of your program, and unless you say `dry_run: false` it
+only tells what it would do:
+
+```blood
+layer sftp.SyncWatch.Printed: sftp.SyncWatch needs { std.sys.Stdio } {
+    fn line(text: str) { std.sys.Stdio.eprintln(text) }
+    fn stopped() -> bool { false }
+}
+
+fn publish(mut server: sftp.Client) -> bool needs { sftp.Stream, sftp.SyncWatch, std.sys.Fs } fails { sftp.SftpError } {
+    let done = sftp.sync(mut server, sftp.SyncOptions {
+        upload: true, local: "/home/me/site", remote: "~/www", dry_run: false, delete: true, exclude: [".git", "*.log"],
+    })?
+    done.problems == 0
+}
+```
+
+```
+upload index.html (5120 bytes, newer)
+delete old.html
+Done: upload 1 file(s), 5120 bytes; delete 1; 14 already the same; 0 problem(s)
+```
+
+- `compare_content` reads the files of the same size on both sides instead of trusting their dates.
+- `delete` removes what the source doesn't have. It is refused for a whole drive or file system and when
+  the source has no files, and nothing is deleted if some copy failed.
+- `exclude` leaves names alone on both sides, or paths from the root when they have a `/`. `*` and `?`
+  don't go past a `/`.
+- Symbolic links are skipped, with what is behind them. A file on one side and a folder on the other is a
+  problem, and nothing inside is touched.
+- A file that fails is a problem and the rest goes on. `sync` itself fails when it can't start, when the
+  connection is lost, or with the message `Stopped` after `stopped` says so.
 
 ### Over blood-ssh
 
@@ -162,6 +199,7 @@ time, serve it from an account that has nothing else.
 | Extensions | `supports`, `replace` (rename over a file), `sync`, `space`, `copy_data`, `extended` |
 | Folders | `list_dir`, `make_dir`, `make_dir_with`, `remove_dir`, `remove_tree`, `tree_size` |
 | Many files, in steps | `Batch.new` with a list of `Task`, then `step`, `progress`, `problems` and `cancel` |
+| Sync | `sync` with `SyncOptions`, which gives a `SyncResult`; the `SyncWatch` service gets each line and can stop it |
 | Server | `Server.new`, `turn` and `close` |
 | Paths | `join`, `parent`, `is_safe_name`, `is_safe_local_name`, `unique_name` |
 | Connection | the `Stream` service: [link.blood](examples/over_ssh/link.blood), your own layer, or `Process.ssh`, `Process.spawn` and `Stream.Process` |
@@ -209,6 +247,12 @@ OpenSSH's order. `own_server_tests.blood` runs the same work against it as again
   keep them, except the setuid, setgid and sticky bits of files.
 - A `Batch` doesn't follow links to folders: it reports them, `Remove` takes away the link, and a
   recursive `SetMode` skips links. For a link to a file, it copies or transfers the file.
+- `sync` waits until it ends, and copies one file after another. It keeps no dates or permissions: a new
+  file has the date of its copy, so with clocks that disagree a file can be copied again, or a change of
+  the same size be missed; `compare_content` avoids both. A file that is replaced keeps its permissions.
+  An upload is written over the old file, and removed if it fails half way.
+- With `sync`, a name on the server that Windows doesn't take ends a download before anything changes,
+  unless it is excluded.
 - Names that Windows doesn't take (`a:b`, `nul`, `x.`) are not downloaded on any system, and are
   reported. Names that aren't UTF-8 are reported too.
 - `Server` doesn't tell owners or free space. On Windows it doesn't change permissions, and names that

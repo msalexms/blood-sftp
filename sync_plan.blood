@@ -1,0 +1,187 @@
+/// What a sync has to do, decided from the two trees alone: nothing here reads or changes a file.
+namespace sftp
+
+@derive(Copy, Eq)
+priv enum Kind { File, Dir, Other }
+
+@derive(Copy)
+priv struct Item {
+    kind: Kind
+    size: u64 = 0
+    /// Seconds since 1970, 0 when it isn't known.
+    modified: u64 = 0
+}
+
+/// A file to copy, and why.
+priv struct Change {
+    rel: str
+    size: u64 = 0
+    why: str = ""
+}
+
+/// Something of the destination that the source doesn't have.
+priv struct Extra {
+    rel: str
+    dir: bool
+}
+
+/// Paths are relative, as `a/b.txt`, and parents come before what they hold.
+priv struct Plan {
+    dirs: Vec<str> = []
+    copies: Vec<Change> = []
+    /// Files of the same size, to copy only if what they hold differs.
+    compare: Vec<Change> = []
+    /// In the order to delete it: what a folder holds comes before the folder.
+    extras: Vec<Extra> = []
+    /// What can't be synced: its path and why.
+    conflicts: Vec<Change> = []
+    same: u64 = 0
+}
+
+/// How the destination tells names apart.
+priv fn key_of(rel: str, one_case: bool) -> str { if one_case { std.text.lower(rel) } else { rel.clone() } }
+
+/// Whether `key` is one of `keys`, or inside of one.
+priv fn is_within(key: str, keys: std.BTreeSet<str>) -> bool {
+    if keys.is_empty() { return false }
+    if keys.contains(key) { return true }
+    for i in 0..key.len() {
+        if key.byte(i) == '/' && keys.contains(key[0..i].clone()) { return true }
+    }
+    false
+}
+
+priv fn has_files(tree: std.BTreeMap<str, Item>) -> bool {
+    for e in tree.entries_cloned() {
+        if e.1.kind != .Dir { return true }
+    }
+    false
+}
+
+/// Compares the trees. `untouched` are paths, such as links, that stay as they are on both sides with
+/// all that is inside. `one_case` is whether the destination takes `A` and `a` for the same name:
+/// there, what was just copied as `a` must not be deleted for being called `A`.
+priv fn make_plan(source: std.BTreeMap<str, Item>, dest: std.BTreeMap<str, Item>, untouched: [str], compare_content: bool, delete: bool, one_case: bool) -> Plan {
+    let plan = Plan {}
+    let blocked = std.BTreeSet.new<str>()
+    for rel in untouched { blocked.insert(key_of(rel, one_case)) }
+    let there = std.BTreeMap.new<str, Item>()
+    for e in dest.entries_cloned() { there.insert(key_of(e.0, one_case), e.1) }
+    let seen = std.BTreeSet.new<str>()
+    for e in source.entries_cloned() {
+        let rel = e.0.clone()
+        let item: Item = e.1
+        let key = key_of(rel, one_case)
+        if is_within(key, blocked) { continue }
+        let why: str = ""
+        let now = there.get_cloned(key)
+        if seen.contains(key) {
+            why = "another name differs from it only in capital letters"
+        } else if item.kind == .Other {
+            why = "not a file or a folder"
+        } else if now is .Some(d) {
+            if d.kind == .Other {
+                why = "not a file or a folder on the other side"
+            } else if d.kind != item.kind {
+                why = "a file on one side and a folder on the other"
+            }
+        }
+        seen.insert(key.clone())
+        if !why.is_empty() {
+            // Nothing inside of it can be copied, nor deleted, until someone solves this.
+            blocked.insert(move key)
+            plan.conflicts.push(Change { rel, why })
+            continue
+        }
+        let .Some(d) = now else {
+            if item.kind == .Dir { plan.dirs.push(rel) } else { plan.copies.push(Change { rel, size: item.size, why: "new" }) }
+            continue
+        }
+        if item.kind == .Dir { continue }
+        if d.size != item.size {
+            plan.copies.push(Change { rel, size: item.size, why: "size differs" })
+        } else if compare_content {
+            plan.compare.push(Change { rel, size: item.size, why: "content differs" })
+        } else if item.modified > d.modified {
+            plan.copies.push(Change { rel, size: item.size, why: "newer" })
+        } else {
+            plan.same += 1
+        }
+    }
+    if delete {
+        let all = dest.entries_cloned()
+        let i = all.len()
+        while i > 0 {
+            i -= 1
+            let key = key_of(all[i].0, one_case)
+            if !seen.contains(key) && !is_within(key, blocked) {
+                plan.extras.push(Extra { rel: all[i].0.clone(), dir: all[i].1.kind == .Dir })
+            }
+        }
+    }
+    plan
+}
+
+/// Whether `rel` matches one of `patterns`. One without `/` is for a name at any depth, and one with
+/// it for the path from the root.
+priv fn is_excluded(rel: str, patterns: [str]) -> bool {
+    for given in patterns {
+        let p = given.trim().clone()
+        while p.ends_with("/") { p = p[0..p.len() - 1].clone() }
+        let subject = if p.contains("/") { rel.clone() } else { cut_name(rel).1 }
+        while p.starts_with("./") { p = p[2..p.len()].clone() }
+        while p.starts_with("/") { p = p[1..p.len()].clone() }
+        if !p.is_empty() && matches_pattern(p, subject) { return true }
+    }
+    false
+}
+
+/// The folder of a relative path, empty at the root, and its name.
+priv fn cut_name(rel: str) -> (str, str) {
+    let i = rel.len()
+    while i > 0 && rel.byte(i - 1) != '/' { i -= 1 }
+    (if i > 0 { rel[0..i - 1].clone() } else { "" }, rel[i..rel.len()].clone())
+}
+
+/// `*` and `?` as in a shell; neither goes past a `/`.
+priv fn matches_pattern(pattern: str, text: str) -> bool {
+    let p: u64 = 0
+    let t: u64 = 0
+    // Where to try again: after the last `*`, and the first byte it doesn't cover yet. Going back
+    // only to the last one is enough, and keeps many of them from taking forever.
+    let star: Option<u64> = .None
+    let covered: u64 = 0
+    loop {
+        if p < pattern.len() && pattern.byte(p) == '*' {
+            p += 1
+            star = .Some(p)
+            covered = t
+            continue
+        }
+        if t == text.len() && p == pattern.len() { return true }
+        if t < text.len() && p < pattern.len() {
+            if pattern.byte(p) == '?' && text.byte(t) != '/' {
+                p += 1
+                t = after_char(text, t)
+                continue
+            }
+            if pattern.byte(p) != '?' && pattern.byte(p) == text.byte(t) {
+                p += 1
+                t += 1
+                continue
+            }
+        }
+        let .Some(back) = star else { return false }
+        if covered == text.len() || text.byte(covered) == '/' { return false }
+        covered = after_char(text, covered)
+        p = back
+        t = covered
+    }
+}
+
+/// The start of the character that follows the one at `i`.
+priv fn after_char(text: str, i: u64) -> u64 {
+    let next = i + 1
+    while next < text.len() && (text.byte(next) & 0xC0) == 0x80 { next += 1 }
+    next
+}

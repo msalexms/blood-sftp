@@ -1,0 +1,111 @@
+/// What a sync decides, without files.
+namespace sftp
+
+priv fn tree_of(items: [(str, u64, u64)]) -> std.BTreeMap<str, Item> {
+    let out = std.BTreeMap.new<str, Item>()
+    for i in items {
+        // A name that ends in `/` is a folder, and one that ends in `|`, a pipe.
+        let kind: Kind = if i.0.ends_with("/") { .Dir } else if i.0.ends_with("|") { .Other } else { .File }
+        let rel = if kind == .File { i.0.clone() } else { i.0[0..i.0.len() - 1].clone() }
+        out.insert(rel, Item { kind, size: i.1, modified: i.2 })
+    }
+    out
+}
+
+/// The plan in a line: `+` folders, `>` copies, `?` comparisons, `-` deletes, `!` conflicts, `=` equal.
+priv fn told(p: Plan) -> str {
+    let out: Vec<str> = []
+    for d in p.dirs { out.push("+$d") }
+    for f in p.copies { out.push(">${f.rel}:${f.size}:${f.why}") }
+    for f in p.compare { out.push("?${f.rel}") }
+    for e in p.extras { out.push("-${e.rel}${slash(e.dir)}") }
+    for f in p.conflicts { out.push("!${f.rel}") }
+    if p.same > 0 { out.push("=${p.same}") }
+    std.text.join(out, " ")
+}
+
+priv fn planned(source: [(str, u64, u64)], dest: [(str, u64, u64)]) -> str {
+    told(make_plan(tree_of(source), tree_of(dest), [], false, true, false))
+}
+
+test "only what is missing, has another size or is newer is copied" {
+    assert planned([], []) == ""
+    assert planned([("a", 1, 5)], []) == ">a:1:new"
+    assert planned([("a", 1, 5)], [("a", 2, 9)]) == ">a:1:size differs"
+    assert planned([("a", 1, 5)], [("a", 1, 4)]) == ">a:1:newer"
+    assert planned([("a", 1, 5)], [("a", 1, 5)]) == "=1"
+    assert planned([("a", 1, 5)], [("a", 1, 6)]) == "=1"
+    // Folders have no size nor date that matter.
+    assert planned([("d/", 1, 5), ("d/e/", 0, 0), ("d/e/f", 3, 0)], [("d/", 9, 1)]) == "+d/e >d/e/f:3:new"
+}
+
+test "with compare_content the dates don't count" {
+    let source = tree_of([("a", 1, 5), ("b", 2, 5), ("c", 1, 1)])
+    let dest = tree_of([("a", 1, 1), ("b", 1, 1), ("c", 1, 9)])
+    assert told(make_plan(source, dest, [], true, false, false)) == ">b:2:size differs ?a ?c"
+}
+
+test "what a folder holds is deleted before the folder" {
+    let dest: Vec<(str, u64, u64)> = [("a", 1, 1), ("d/", 0, 0), ("d-x", 1, 1), ("d/e/", 0, 0), ("d/e/f", 1, 1), ("d/g", 1, 1)]
+    assert planned([("a", 1, 1)], dest) == "-d/g -d/e/f -d/e/ -d-x -d/ =1"
+    assert told(make_plan(tree_of([("a", 1, 1)]), tree_of(dest), [], false, false, false)) == "=1"
+}
+
+test "a file against a folder is one problem, and nothing inside is touched" {
+    assert planned([("x/", 0, 0), ("x/a", 1, 1), ("x/b/", 0, 0), ("xy", 1, 1)], [("x", 1, 1)]) == ">xy:1:new !x"
+    assert planned([("x", 1, 1)], [("x/", 0, 0), ("x/a", 1, 1), ("y", 1, 1)]) == "-y !x"
+    assert planned([("p|", 0, 0), ("q", 1, 1)], [("q|", 0, 0)]) == "!p !q"
+}
+
+test "links, and what is inside of a folder that is one, stay as they are" {
+    // `l` is a link on one side and a folder on the other.
+    let files = tree_of([("a", 1, 1), ("l/", 0, 0), ("l/b", 1, 1), ("lb", 1, 1)])
+    let other = tree_of([("a", 1, 1)])
+    assert told(make_plan(files, other, ["l"], false, true, false)) == ">lb:1:new =1"
+    assert told(make_plan(other, files, ["l"], false, true, false)) == "-lb =1"
+}
+
+test "where capital letters don't count, a file is not deleted after its copy" {
+    let source = tree_of([("Dir/", 0, 0), ("Dir/A", 1, 5), ("É", 1, 5)])
+    let dest = tree_of([("dir/", 0, 0), ("dir/a", 1, 1), ("é", 1, 5), ("Z", 1, 1)])
+    assert told(make_plan(source, dest, [], false, true, true)) == ">Dir/A:1:newer -Z =1"
+    assert told(make_plan(source, dest, [], false, true, false)) == "+Dir >Dir/A:1:new >É:1:new -é -dir/a -dir/ -Z"
+    // Two names of the source for one of the destination.
+    assert told(make_plan(tree_of([("A", 1, 1), ("a", 2, 1)]), tree_of([]), [], false, true, true)) == ">A:1:new !a"
+}
+
+test "a source of folders alone has no files" {
+    assert !has_files(tree_of([])) && !has_files(tree_of([("a/", 0, 0), ("a/b/", 0, 0)]))
+    assert has_files(tree_of([("a/", 0, 0), ("a/b", 0, 0)]))
+}
+
+test "wildcards" {
+    for yes in [("", ""), ("*", ""), ("*", "abc"), ("a*c", "ac"), ("a*c", "abcbc"), ("**", "x"), ("a?c", "añc"), ("*.b.c", "a.b.b.c"),
+        ("*a*b*", "xaxbx"), ("*/b", "a/b"), ("a/*/c", "a/b/c"), ("?", "ñ"), ("*?", "ñ"), ("\\*", "\\x")] {
+        assert matches_pattern(yes.0, yes.1)
+    }
+    for no in [("", "a"), ("a", ""), ("?", ""), ("a", "ab"), ("ab", "a"), ("*", "a/b"), ("?", "/"), ("a?b", "a/b"), ("*b", "a/b"),
+        ("a*/b", "axx/c"), ("??", "ñ"), ("a*c", "abcd"), ("*?/x", "/x"), ("a/*/c", "a/b/b/c")] {
+        assert !matches_pattern(no.0, no.1)
+    }
+    // Many `*` don't take forever.
+    let long: str = ""
+    for _ in 0..5000u64 { long.push("a") }
+    assert !matches_pattern("*a*a*a*a*a*a*a*a*a*a*a*a*b", long)
+}
+
+test "what is excluded" {
+    for yes in [("a/b/.git", ".git"), ("a/x.pyc", "*.pyc"), ("build/out", "build/*"), ("dist", "dist/"), ("dist", "/dist"), ("dist", " ./dist "), ("a/dist", "dist//")] {
+        assert is_excluded(yes.0, [yes.1.clone()])
+    }
+    for no in [("a/build/out", "build/*"), ("src/main.py", "*.pyc"), ("a", ""), ("a", "/"), ("a/dist", "/dist"), ("build/out/x", "build/*"), ("Dist", "dist")] {
+        assert !is_excluded(no.0, [no.1.clone()])
+    }
+    assert is_excluded("b", ["a", "b"]) && !is_excluded("b", [])
+}
+
+test "whole drives and file systems" {
+    for yes in ["/", "", "//", "/.", "/a/..", "/..", "..", "/C:/", "/c:", "C:"] { assert is_remote_drive(yes) }
+    for no in ["/a", "a", "/srv/app", "/C:/x", "/ab:", "/1:"] { assert !is_remote_drive(no) }
+    assert starts_with_drive("/C:/x") && !starts_with_drive("/a/C:/x") && !starts_with_drive("/c:x")
+}

@@ -12,7 +12,7 @@ priv fn near(root: str, home: str) -> std.sync.Shared<std.sync.Mutex<Near>> {
 }
 
 /// What the client writes goes to the server, and it reads what the server answers.
-priv layer Stream.Own(near: std.sync.Shared<std.sync.Mutex<Near>>): Stream needs { std.sys.Fs } {
+layer Stream.Own(near: std.sync.Shared<std.sync.Mutex<Near>>): Stream needs { std.sys.Fs } {
     fn write_all(bytes: [u8]) fails { SftpError } {
         std.sync.Shared.with_mutex<Near, Result<(), SftpError>>(near, |mut v: Near| -> Result<(), SftpError> {
             v.input.push_bytes(bytes)
