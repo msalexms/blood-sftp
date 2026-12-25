@@ -48,6 +48,8 @@ priv struct Scan {
     links: Vec<str> = []
     /// What can't be synced.
     bad: Vec<Change> = []
+    /// Folders with names that can't be told. The rest of what they hold is synced.
+    unnamed: Vec<str> = []
 }
 
 /// Makes one folder like the other, telling `SyncWatch` each change. A file that fails is a line and
@@ -94,6 +96,7 @@ pub fn sync(mut c: Client, options: SyncOptions) -> SyncResult needs { Stream, S
         untouched.push(bad.rel.clone())
         result.trouble(bad.rel, bad.why)
     }
+    for rel in locals.unnamed { result.trouble(rel, "a file inside has a name that is not UTF-8") }
     let one_case = if upload { starts_with_drive(remote) } else { std.os.target() != .Linux }
     let plan = if upload {
         make_plan(locals.tree, remotes.tree, untouched, options.compare_content, options.delete, one_case)
@@ -277,7 +280,7 @@ priv fn scan_local(root: str, exclude: [str], source: bool) -> Scan needs { std.
         let dir = local_path(root, inside)
         let all = try { std.sys.Fs.list_lossless(dir)? } catch { e => fail refused("Cannot read '$dir': ${e.kind.message()}") }
         if source && !all.invalid.is_empty() {
-            out.bad.push(Change { rel: if inside.is_empty() { "." } else { inside.clone() }, why: "a file inside has a name that is not UTF-8" })
+            out.unnamed.push(if inside.is_empty() { "." } else { inside.clone() })
         }
         for e in all.entries {
             let rel = if inside.is_empty() { e.name.clone() } else { "$inside/${e.name}" }

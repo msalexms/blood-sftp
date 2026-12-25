@@ -368,6 +368,17 @@ test "on Linux: permissions stay, and odd files and names are problems" {
             assert std.sys.Fs.lstat(local_path(s.here, "run"))?.mode.to_u32() & 0o777 == 0o500
             assert all_of(s.here)? == "run=newer"
 
+            // A name that isn't UTF-8 is a problem, and what is next to it goes on.
+            put(s.here, "odd/fine", "1")?
+            let name = std.bytes.Bytes.new()
+            name.push_bytes(std.bytes.of_str(local_path(s.here, "odd/x")))
+            name.push_byte(255)
+            let odd = std.path.OsPath.from_bytes(name.view_of())
+            std.sys.Fs.write_os(odd, [1u8])?
+            assert synced(mut c, up(s), 0).starts_with("error odd: a file inside has a name that is not UTF-8\nupload odd/fine (1 bytes, new)\n")
+            std.sys.Fs.remove_tree(local_path(s.here, "odd"))?
+            std.sys.Fs.remove_tree(local_path(s.app(), "odd"))?
+
             // A name with `\` can't go up, and one from the server ends the sync unless it is excluded.
             put(s.here, "a\\b", "1")?
             put(s.app(), "old", "1")?
@@ -380,5 +391,34 @@ test "on Linux: permissions stay, and odd files and names are problems" {
             assert synced(mut c, SyncOptions { exclude: ["*"], ..down(s) }, 0) == "failed: invalid entry name: \"c\\\\d\""
             assert synced(mut c, up(s), 0) == "failed: invalid entry name: \"c\\\\d\""
         }
+    }
+}
+
+test "both ways with a real sftp-server" {
+    provide { WinPipeSys, std.sys.SystemEnv, std.sys.SystemFs } {
+        if !std.sys.Fs.exists(SERVER)? { return }
+        let dir = std.r#test.TempDir.with_prefix("sftp-sync")?
+        defer dir.close_quiet()
+        let s = two_sides(dir.path())?
+        // Several requests in flight, and answers that take their time.
+        let long: str = ""
+        for i in 0..150000u64 { long.push("$i,") }
+        for f in [("big", long.clone()), ("d/e/f", "x"), ("d/none", ""), ("n.log", "no")] { put(s.here, f.0, f.1)? }
+        put(s.app(), "old/f", "x")?
+        let app = server_path(s.app())
+        let server = Process.spawn(SERVER, [])?
+        provide { Stream.Process(server) } {
+            let c = Client.connect()?
+            let there = SyncOptions { remote: join(app, "new/one"), ..up(s) }
+            assert synced(mut c, there, 0).contains("Done: upload 3 file(s), ${long.len() + 1} bytes; delete 0; 0 already the same; 0 problem(s)")
+            assert synced(mut c, SyncOptions { compare_content: true, ..there }, 0).ends_with("result 0 0 0 0 3 0")
+            // The whole of it, with what was there deleted.
+            assert synced(mut c, SyncOptions { remote: app.clone(), delete: true, ..up(s) }, 0).ends_with("\nresult 0 3 ${long.len() + 1} 9 0 0")
+            let back = local_path(s.here, "back")
+            assert synced(mut c, SyncOptions { local: back.clone(), remote: app.clone(), ..down(s) }, 0).ends_with("result 0 3 ${long.len() + 1} 0 0 0")
+            assert all_of(back)? == all_of(s.app())? && std.sys.Fs.read_text(local_path(back, "big"))? == long
+            assert synced(mut c, SyncOptions { remote: join(app, "nope"), ..down(s) }, 0).starts_with("failed: '")
+        }
+        server.close()
     }
 }
