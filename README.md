@@ -14,7 +14,7 @@ In your `package.blood`:
 
 ```blood
 deps: [
-    Dep { name: "sftp", source: .Git { url: "https://github.com/msalexms/blood-sftp", tag: "v0.9.0" }, caps: [.Env, .Fs], allow_ffi: true }
+    Dep { name: "sftp", source: .Git { url: "https://github.com/msalexms/blood-sftp", tag: "v0.10.0" }, caps: [.Env, .Fs], allow_ffi: true }
 ]
 ```
 
