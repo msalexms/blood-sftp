@@ -1,12 +1,26 @@
+<p align="center"><img src=".github/header.svg" alt="blood-sftp: SFTP client and server, over any connection" width="100%"></p>
+
 # blood-sftp
 
-**SFTP for Blood.** An SFTP (protocol version 3) client and server written in [Blood](https://github.com/anomalyco/blood), plus folder operations and safe remote path helpers. No dependencies.
+[![CI](https://github.com/msalexms/blood-sftp/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/msalexms/blood-sftp/actions/workflows/test.yml) [![Release](https://img.shields.io/github/v/release/msalexms/blood-sftp?color=d3202f)](https://github.com/msalexms/blood-sftp/releases) ![Blood 0.0.19](https://img.shields.io/badge/Blood-0.0.19-d3202f) ![Platforms: Linux, Windows](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-grey) [![Licence: MIT](https://img.shields.io/badge/licence-MIT-grey)](LICENSE)
 
-The protocol is pure Blood and goes over any connection. With [blood-ssh](https://github.com/msalexms/blood-ssh)
-everything down to the socket is Blood, with no other program. It can also use the OpenSSH that comes
-with the system, with your `ssh-agent` and `~/.ssh/config`. Both work on Linux and Windows.
+**An SFTP (protocol version 3) client and server for Blood.**
+
+With folder operations and safe remote path helpers. The protocol is pure Blood and goes over any
+connection: with [blood-ssh](https://github.com/msalexms/blood-ssh) everything down to the socket is
+Blood, with no other program, and it can also use the OpenSSH that comes with the system, with your
+`ssh-agent` and `~/.ssh/config`. No dependencies.
 
 Requires Blood 0.0.19. Blood is pre-alpha, so expect this library to change with it.
+
+## Features
+
+- Every request of the SFTP version 3 draft, as a client and as a server.
+- Downloads and uploads in steps that never wait, with several requests in flight.
+- `Batch`: copy, move, remove, change modes, download and upload whole folders, with progress and `cancel`.
+- OpenSSH extensions: rename over a file, hard links, `fsync`, free space and copies that stay on the server.
+- A server for one folder, over any connection.
+- Names from a server are checked before they become local files.
 
 ## Install
 
@@ -19,8 +33,9 @@ deps: [
 ```
 
 Then run `blood pkg lock`. `.Fs` is only for `Batch` and `Server`, which read and write local files.
+The dependency needs `allow_ffi: true` for the system functions listed in its `package.blood`.
 
-## Use
+## Quick start
 
 Every call needs a `Stream`, the connection to the server's SFTP. With one in place:
 
@@ -35,6 +50,8 @@ fn copy(file: str, folder: str) needs { sftp.Stream, std.sys.Fs, std.sys.Stdio }
     std.sys.Fs.write("$file.back", back)?
 }
 ```
+
+## Guide
 
 ### Many files, without stopping
 
@@ -126,6 +143,11 @@ while std.sys.Stdio.read_in_max(mut input, 65536)? > 0 {
 server.close()
 ```
 
+**The folder is not a sandbox.** `Server` doesn't limit who does what: whoever has the connection
+can read, write and delete in it. The text of a path can't climb out of it, but symbolic links are
+followed wherever they lead, and a client can make a link to any place. Serve it only to clients you
+would let into the whole account that runs it.
+
 ## API
 
 | Area | API |
@@ -143,20 +165,30 @@ server.close()
 | Paths | `join`, `parent`, `is_safe_name`, `is_safe_local_name`, `unique_name` |
 | Connection | the `Stream` service: [link.blood](examples/over_ssh/link.blood), your own layer, or `Process.ssh`, `Process.spawn` and `Stream.Process` |
 
+## Platforms
+
+Linux and Windows. Every change is tested on Linux, the client also against OpenSSH's server and this
+library's server also with OpenSSH's `sftp`.
+
 ## Standards
 
 SFTP version 3, [draft-ietf-secsh-filexfer-02](https://datatracker.ietf.org/doc/html/draft-ietf-secsh-filexfer-02),
-the version OpenSSH speaks. `protocol_tests.blood` checks what the client does with servers that
-break it. SSH itself (RFC 4251 to 4254) is in blood-ssh.
+the version OpenSSH speaks. A server that speaks another version is refused. `protocol_tests.blood`
+checks what the client does with servers that break it. SSH itself (RFC 4251 to 4254) is in blood-ssh.
 
-Every request of the draft is covered. Of [OpenSSH's extensions](https://github.com/openssh/openssh-portable/blob/master/PROTOCOL),
-`posix-rename`, `hardlink`, `fsync`, `statvfs` and `copy-data` have their own function, used only when the server
-announces them in the version known; `extended` sends any other. Links are made with the arguments
-in the order of the draft or in OpenSSH's, which is the opposite, depending on what the server is.
+Every request of the draft is covered. Of [OpenSSH's extensions](https://github.com/openssh/openssh-portable/blob/master/PROTOCOL):
 
-The server answers every request of the draft and `posix-rename`, `hardlink`, `fsync` and `copy-data`.
-As it announces those, it takes the arguments of a link in OpenSSH's order. `own_server_tests.blood`
-runs the same work against it as against OpenSSH's own.
+| Extension | Client | Server |
+| --- | --- | --- |
+| `posix-rename@openssh.com`, `hardlink@openssh.com`, `fsync@openssh.com` | yes | yes |
+| `copy-data` | yes | yes |
+| `statvfs@openssh.com` | yes | no |
+| any other | `extended` sends it | answered as unsupported |
+
+The client uses an extension's own function only when the server announces it in the version known.
+Links are made with the arguments in the order of the draft or in OpenSSH's, which is the opposite,
+depending on what the server is; this library's server announces OpenSSH's extensions and takes
+OpenSSH's order. `own_server_tests.blood` runs the same work against it as against OpenSSH's own.
 
 ## Limits
 
@@ -165,6 +197,7 @@ runs the same work against it as against OpenSSH's own.
 - With a `Process`, writing blocks when the child isn't reading, and a child that can't write its own
   output stops reading. `Client` reads its answers in time; a program that uses `Stream` directly must
   do so too.
+- A packet from the other side may be 1 MiB at most.
 - `read_file` and `write_file` have one request in flight at a time, so they are slow over
   high-latency links; `Download` and `Upload` keep several.
 - `read_file` and `write_file` hold the whole file in memory.
@@ -177,20 +210,24 @@ runs the same work against it as against OpenSSH's own.
   recursive `SetMode` skips links. For a link to a file, it copies or transfers the file.
 - Names that Windows doesn't take (`a:b`, `nul`, `x.`) are not downloaded on any system, and are
   reported. Names that aren't UTF-8 are reported too.
-- `Server` doesn't limit who does what: whoever has the connection can read, write and delete in the
-  folder. Paths can't leave it, but a link in it that leads out is followed.
 - `Server` doesn't tell owners or free space. On Windows it doesn't change permissions, and names that
   Windows takes for something else (`a:b`, `nul`, `x.`) are refused.
 - After `cancel`, folders and files already finished stay.
 - `Move` is a rename: the server refuses it between two of its disks.
-- The root package needs `ffi` approval for the system functions listed in `package.blood` (`Dep { allow_ffi: true }`).
 
-## Develop
+## Development
 
 ```sh
 blood test
 ```
 
-## License
+On Linux some tests run OpenSSH's `/usr/lib/openssh/sftp-server`.
+
+## Related
+
+- [blood-ssh](https://github.com/msalexms/blood-ssh): the SSH connection under it, with no external program.
+- [blood-credentials](https://github.com/msalexms/blood-credentials): keeps passwords and passphrases in the system's keyring.
+
+## Licence
 
 MIT, see [LICENSE](LICENSE).
