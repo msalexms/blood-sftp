@@ -616,6 +616,13 @@ pub fn Client.download(mut c: Client, path: str) -> Download needs { Stream } fa
     Download { handle: c.open_handle(FXP_OPEN, open.view_of())?, pieces: [], next: 0, given: 0, ended: false }
 }
 
+/// Like `download`, from the byte `offset` on: what was added to a log since it was last read.
+pub fn Client.download_from(mut c: Client, path: str, offset: u64) -> Download needs { Stream } fails { SftpError } {
+    let d = c.download(path)?
+    d.next = offset
+    d
+}
+
 /// Bytes handed out so far.
 pub fn Download.received(d: Download) -> u64 { d.given }
 
@@ -687,6 +694,26 @@ priv fn Client.wait_reply(mut c: Client, id: u32) -> Vec<u8> needs { Stream } fa
             fail SftpError.Transport { message: "connection closed" }
         }
     }
+}
+
+/// A question about a file whose answer is on its way. Ask it again until it answers: until then
+/// the client keeps a place for it.
+pub struct Question {
+    priv id: u32
+}
+
+/// Like `stat`, without waiting. See `Question.answer`.
+pub fn Client.ask(mut c: Client, path: str) -> Question needs { Stream } fails { SftpError } {
+    Question { id: c.send(FXP_STAT, path_field(path).view_of())? }
+}
+
+/// The attributes of the file if they have arrived. Not to be called again after that, nor after
+/// it fails.
+pub fn Question.answer(q: Question, mut c: Client) -> Option<Attrs> needs { Stream } fails { SftpError } {
+    let .Some(reply) = c.try_reply(q.id)? else { return .None }
+    expect(reply, FXP_ATTRS)?
+    let at: u64 = 5
+    .Some(get_attrs(reply, mut at)?)
 }
 
 /// A file being written. Give it bytes with `send` while `wants_data`, and call `poll`.

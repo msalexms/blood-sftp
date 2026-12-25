@@ -2,7 +2,7 @@
 /// as a channel of blood-ssh. On Windows and Linux it can also run the system's OpenSSH.
 Package {
     name: "sftp"
-    version: "0.9.0"
+    version: "0.10.0"
     src: "."
     ffi: Ffi {
         symbols: [

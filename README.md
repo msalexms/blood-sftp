@@ -116,7 +116,7 @@ ffi: Ffi {}
 | --- | --- |
 | Session | `Client.connect`, or `Client.begin` and `finish_connect` to not wait; `realpath` |
 | Files | `read_file`, `write_file`, `stat`, `lstat`, `rename`, `remove_file` |
-| Without waiting | `Client.download` and `Client.upload` (or `upload_with`), then `poll` from your loop and `finish` |
+| Without waiting | `Client.download` (or `download_from`) and `Client.upload` (or `upload_with`), then `poll` from your loop and `finish`; `Client.ask` and `Question.answer` for the attributes |
 | Attributes | `set_attrs`, `file_attrs`, `set_file_attrs`: size, owner, permissions and times |
 | Open files | `open` with `FXF_` flags, `read_at`, `write_at`, `close_file` |
 | Links | `read_link`, `make_link`, `hard_link` |

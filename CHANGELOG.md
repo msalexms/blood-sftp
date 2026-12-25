@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.10.0
+
+- `Client.ask` asks for the attributes of a file without waiting, and `Question.answer` gives them when
+  they arrive: to see from a loop whether a file changed.
+- `Client.download_from` reads a file from a place on, as with a log that grows.
+
 ## 0.9.0
 
 - `Process` and `Stream.Process` also work on Linux, with the same functions: `Process.ssh` runs

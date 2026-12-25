@@ -74,6 +74,24 @@ priv fn exercise(root: str) needs { Stream } fails { SftpError } {
     assert down.received() == 100000
     down.finish(mut c)?
     assert std.bytes.eq(got.view_of(), data.view_of())
+    // From a place on, as with a log that grows.
+    let rest = c.download_from(copy, 99990)?
+    let tail = std.bytes.Bytes.new()
+    while !rest.is_done() { tail.push_bytes(rest.poll(mut c)?.view_of()) }
+    rest.finish(mut c)?
+    assert std.bytes.eq(tail.view_of(), data.view_range(99990, 100000))
+    // Asked without waiting, with other requests before the answer.
+    let size = c.ask(copy)?
+    let gone = c.ask(join(dir, "nope"))?
+    assert c.stat(sub)?.is_dir()
+    let said: Option<Attrs> = .None
+    while said.is_none() { said = size.answer(mut c)? }
+    assert (said is .Some(a) && a.size == .Some(100000))
+    let code: u32 = 0
+    while code == 0 {
+        code = try { let _ = gone.answer(mut c)?; 0u32 } catch { SftpError.Status { code, .. } => code, _ => 99u32 }
+    }
+    assert code == 2
     // Cancelling leaves the connection usable.
     let cut = c.download(copy)?
     let _ = cut.poll(mut c)?
