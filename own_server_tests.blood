@@ -7,8 +7,9 @@ priv struct Near {
     out: std.bytes.Bytes
 }
 
-priv fn near(root: str, home: str) -> std.sync.Shared<std.sync.Mutex<Near>> {
-    std.sync.Shared.new_mutex<Near>(Near { server: Server.new(root, home), input: std.bytes.Bytes.new(), out: std.bytes.Bytes.new() })
+priv fn near(root: str, home: str) -> std.sync.Shared<std.sync.Mutex<Near>> { served(Server.new(root, home)) }
+priv fn served(move server: Server) -> std.sync.Shared<std.sync.Mutex<Near>> {
+    std.sync.Shared.new_mutex<Near>(Near { server, input: std.bytes.Bytes.new(), out: std.bytes.Bytes.new() })
 }
 
 /// What the client writes goes to the server, and it reads what the server answers.
@@ -140,6 +141,33 @@ priv fn send(mut s: Server, bytes: [u8]) -> Vec<u8> needs { std.sys.Fs } fails {
     input.push_bytes(bytes)
     s.turn(mut input, mut out)?
     out.view_of().to_vec()
+}
+
+test "all the files of this computer" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("sftp-own")?
+        defer dir.close_quiet()
+        let there = if std.os.target() == .Windows { "/${dir.path().replace("\\", "/")}" } else { dir.path().clone() }
+        let first = served(Server.computer(dir.path()))
+        defer std.sync.Shared.release_mutex<Near>(move first)
+        provide { Stream.Own(first) } { exercise(there, false)? }
+        let link = served(Server.computer(dir.path()))
+        defer std.sync.Shared.release_mutex<Near>(move link)
+        provide { Stream.Own(link) } {
+            let c = Client.connect()?
+            assert c.realpath(".")? == there
+            assert c.stat("/")?.is_dir()
+            if std.os.target() == .Windows {
+                let drive = there[1..3].clone()
+                assert c.list_dir("/")?.any({ (e: Entry) -> bool => e.name == drive && e.attrs.is_dir() })
+                assert c.realpath(dir.path())? == there
+                assert c.realpath("/${std.text.ascii_lower_str(drive)}/a/..")? == "/$drive"
+                assert c.list_dir("/$drive")?.len() > 0
+                assert code_of(try { c.make_dir("/new")?; .Ok([]) } catch { e => .Err(e) }) == FX_FAILURE
+                assert code_of(try { c.remove_dir("/")?; .Ok([]) } catch { e => .Err(e) }) == FX_PERMISSION_DENIED
+            }
+        }
+    }
 }
 
 test "packets that break the protocol" {

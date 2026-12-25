@@ -20,7 +20,7 @@ Requires Blood 0.0.19. Blood is pre-alpha, so expect this library to change with
 - `Batch`: copy, move, remove, change modes, download and upload whole folders, with progress and `cancel`.
 - `sync`: makes a folder like another, in either direction, copying only what differs.
 - OpenSSH extensions: rename over a file, hard links, `fsync`, free space and copies that stay on the server.
-- A server for one folder, over any connection.
+- A server for one folder or the whole computer (`/C:/Users/me` on Windows), over any connection.
 - Names from a server are checked before they become local files.
 
 ## Install

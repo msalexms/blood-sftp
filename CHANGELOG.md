@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.13.0
+
+- `Server.computer` serves all the files of this computer. On Windows a path starts with its drive, as in
+  `/C:/Users/me`, the form of OpenSSH for Windows, and `/` lists the drives.
+
 ## 0.12.0
 
 - `sync` makes a folder like another over SFTP, in either direction, in the spirit of `rsync`: only what
