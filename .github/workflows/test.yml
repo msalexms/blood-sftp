@@ -23,5 +23,5 @@ jobs:
           test -x /usr/lib/openssh/sftp-server
           test -x /usr/bin/ssh
           blood test --slowest 12
-      - name: A transfer over blood-ssh against OpenSSH
+      - name: The examples, against the server and the client of OpenSSH
         run: bash .github/example.sh

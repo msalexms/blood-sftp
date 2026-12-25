@@ -29,3 +29,28 @@ diff out <(echo "copy.bin 3000000")
 cmp data data.back
 sudo cmp data /home/visitor/folder/copy.bin
 echo "ok: uploaded, listed and downloaded, the same bytes"
+
+# The server of this library, with OpenSSH's own client.
+cp -r "$repo/examples/serve" "$work/serve"
+cd "$work/serve"
+sed -i "s|https://github.com/msalexms/blood-sftp|file://$repo|" package.blood
+blood pkg lock
+blood build serve.main -o serve
+mkdir -p "$work/files/sub"
+sftp -b - -D "$work/serve/serve $work/files" <<END
+cd sub
+put $work/app/data up
+rename up there
+chmod 600 there
+symlink there link
+get there $work/down
+mkdir new
+rmdir new
+-get ../../../etc/passwd $work/leak
+ls -la
+END
+cmp "$work/app/data" "$work/down"
+test ! -e "$work/leak"
+test "$(stat -c %a "$work/files/sub/there")" = 600
+test "$(readlink "$work/files/sub/link")" = there
+echo "ok: served to sftp"
