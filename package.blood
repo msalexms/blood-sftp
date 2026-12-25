@@ -1,8 +1,8 @@
-/// SFTP (protocol version 3) in Blood: codec, client and folder operations over any connection, such
+/// SFTP (protocol version 3) in Blood: codec, client, server and folder operations over any connection, such
 /// as a channel of blood-ssh. On Windows and Linux it can also run the system's OpenSSH.
 Package {
     name: "sftp"
-    version: "0.10.0"
+    version: "0.11.0"
     src: "."
     ffi: Ffi {
         symbols: [

@@ -1,6 +1,6 @@
 # blood-sftp
 
-**SFTP for Blood.** A SFTP (protocol version 3) client written in [Blood](https://github.com/anomalyco/blood), plus folder operations and safe remote path helpers. No dependencies.
+**SFTP for Blood.** An SFTP (protocol version 3) client and server written in [Blood](https://github.com/anomalyco/blood), plus folder operations and safe remote path helpers. No dependencies.
 
 The protocol is pure Blood and goes over any connection. With [blood-ssh](https://github.com/msalexms/blood-ssh)
 everything down to the socket is Blood, with no other program. It can also use the OpenSSH that comes
@@ -14,11 +14,11 @@ In your `package.blood`:
 
 ```blood
 deps: [
-    Dep { name: "sftp", source: .Git { url: "https://github.com/msalexms/blood-sftp", tag: "v0.10.0" }, caps: [.Env, .Fs], allow_ffi: true }
+    Dep { name: "sftp", source: .Git { url: "https://github.com/msalexms/blood-sftp", tag: "v0.11.0" }, caps: [.Env, .Fs], allow_ffi: true }
 ]
 ```
 
-Then run `blood pkg lock`. `.Fs` is only for `Batch`, which reads and writes local files.
+Then run `blood pkg lock`. `.Fs` is only for `Batch` and `Server`, which read and write local files.
 
 ## Use
 
@@ -110,6 +110,22 @@ For this one, your own package also has to declare that it uses FFI, or `provide
 ffi: Ffi {}
 ```
 
+### A server
+
+`Server` serves a folder of this computer. It takes bytes and leaves bytes, so it works over
+anything: a channel of SSH, a pipe or memory. [examples/serve](examples/serve) is a whole one for
+the standard input and output, that `sftp -D` can use.
+
+```blood
+let server = sftp.Server.new("/srv/files", "/")
+while std.sys.Stdio.read_in_max(mut input, 65536)? > 0 {
+    server.turn(mut input, mut out)?
+    std.sys.Stdio.write_out(out.view_of())?
+    out.clear()
+}
+server.close()
+```
+
 ## API
 
 | Area | API |
@@ -123,6 +139,7 @@ ffi: Ffi {}
 | Extensions | `supports`, `replace` (rename over a file), `sync`, `space`, `copy_data`, `extended` |
 | Folders | `list_dir`, `make_dir`, `make_dir_with`, `remove_dir`, `remove_tree`, `tree_size` |
 | Many files, in steps | `Batch.new` with a list of `Task`, then `step`, `progress`, `problems` and `cancel` |
+| Server | `Server.new`, `turn` and `close` |
 | Paths | `join`, `parent`, `is_safe_name`, `is_safe_local_name`, `unique_name` |
 | Connection | the `Stream` service: [link.blood](examples/over_ssh/link.blood), your own layer, or `Process.ssh`, `Process.spawn` and `Stream.Process` |
 
@@ -136,6 +153,10 @@ Every request of the draft is covered. Of [OpenSSH's extensions](https://github.
 `posix-rename`, `hardlink`, `fsync`, `statvfs` and `copy-data` have their own function, used only when the server
 announces them in the version known; `extended` sends any other. Links are made with the arguments
 in the order of the draft or in OpenSSH's, which is the opposite, depending on what the server is.
+
+The server answers every request of the draft and `posix-rename`, `hardlink`, `fsync` and `copy-data`.
+As it announces those, it takes the arguments of a link in OpenSSH's order. `own_server_tests.blood`
+runs the same work against it as against OpenSSH's own.
 
 ## Limits
 
@@ -156,6 +177,10 @@ in the order of the draft or in OpenSSH's, which is the opposite, depending on w
   recursive `SetMode` skips links. For a link to a file, it copies or transfers the file.
 - Names that Windows doesn't take (`a:b`, `nul`, `x.`) are not downloaded on any system, and are
   reported. Names that aren't UTF-8 are reported too.
+- `Server` doesn't limit who does what: whoever has the connection can read, write and delete in the
+  folder. Paths can't leave it, but a link in it that leads out is followed.
+- `Server` doesn't tell owners or free space. On Windows it doesn't change permissions, and names that
+  Windows takes for something else (`a:b`, `nul`, `x.`) are refused.
 - After `cancel`, folders and files already finished stay.
 - `Move` is a rename: the server refuses it between two of its disks.
 - The root package needs `ffi` approval for the system functions listed in `package.blood` (`Dep { allow_ffi: true }`).

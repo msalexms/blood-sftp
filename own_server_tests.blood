@@ -1,0 +1,127 @@
+/// The client and the server of this library, one with the other, over memory.
+namespace sftp
+
+priv struct Near {
+    server: Server
+    input: std.bytes.Bytes
+    out: std.bytes.Bytes
+}
+
+priv fn near(root: str, home: str) -> std.sync.Shared<std.sync.Mutex<Near>> {
+    std.sync.Shared.new_mutex<Near>(Near { server: Server.new(root, home), input: std.bytes.Bytes.new(), out: std.bytes.Bytes.new() })
+}
+
+/// What the client writes goes to the server, and it reads what the server answers.
+priv layer Stream.Own(near: std.sync.Shared<std.sync.Mutex<Near>>): Stream needs { std.sys.Fs } {
+    fn write_all(bytes: [u8]) fails { SftpError } {
+        std.sync.Shared.with_mutex<Near, Result<(), SftpError>>(near, |mut v: Near| -> Result<(), SftpError> {
+            v.input.push_bytes(bytes)
+            try { .Ok(v.server.turn(mut v.input, mut v.out)?) } catch { e => .Err(e) }
+        })?
+    }
+    fn read_some(mut into: std.bytes.Bytes) -> u64 fails { SftpError } {
+        std.sync.Shared.with_mutex<Near, u64>(near, |mut v: Near| -> u64 {
+            let n = v.out.len()
+            into.push_bytes(v.out.view_of())
+            v.out.clear()
+            n
+        })
+    }
+    fn ready() -> bool fails { SftpError } { std.sync.Shared.with_mutex<Near, bool>(near, |mut v: Near| -> bool { !v.out.is_empty() }) }
+}
+
+test "the client's work with this library's server" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("sftp-own")?
+        defer dir.close_quiet()
+        std.sys.Fs.make_dir_all(std.path.join(dir.path(), "in"))?
+        let link = near(dir.path(), "/")
+        defer std.sync.Shared.release_mutex<Near>(move link)
+        provide { Stream.Own(link) } { exercise("/in", false)? }
+        assert std.sys.Fs.list(dir.path())?.is_empty()
+    }
+}
+
+test "a batch with this library's server" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("sftp-own")?
+        defer dir.close_quiet()
+        let link = near(dir.path(), "/")
+        defer std.sync.Shared.release_mutex<Near>(move link)
+        provide { Stream.Own(link) } { exercise_batch("/", dir.path(), true)? }
+    }
+}
+
+priv fn code_of(move r: std.Result<Vec<u8>, SftpError>) -> u32 {
+    match move r {
+        .Ok(_) => FX_OK,
+        .Err(.Status { code, .. }) => code,
+        .Err(_) => 99,
+    }
+}
+
+test "nothing outside the folder can be reached" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("sftp-own")?
+        defer dir.close_quiet()
+        let root = std.path.join(dir.path(), "root")
+        std.sys.Fs.make_dir_all(std.path.join(root, "home"))?
+        std.sys.Fs.write(std.path.join(dir.path(), "secret"), [1u8])?
+        std.sys.Fs.write(std.path.join(std.path.join(root, "home"), "a"), [2u8])?
+        let link = near(root, "/home")
+        defer std.sync.Shared.release_mutex<Near>(move link)
+        provide { Stream.Own(link) } {
+            let c = Client.connect()?
+            assert c.realpath(".")? == "/home" && c.realpath("")? == "/home"
+            assert c.realpath("../../..//x/./y/")? == "/x/y"
+            assert c.read_file("a", 9)?[0] == 2
+            for path in ["/../secret", "../../secret", "/home/../../secret"] {
+                assert code_of(try c.read_file(path, 9)) == FX_NO_SUCH_FILE
+            }
+            if std.os.target() == .Windows {
+                for path in ["/..\\secret", "/home\\..\\..\\secret", "/C:\\Windows\\win.ini", "/a:b", "/nul", "/a."] {
+                    assert code_of(try c.read_file(path, 9)) == FX_FAILURE
+                }
+            }
+        }
+    }
+}
+
+priv fn send(mut s: Server, bytes: [u8]) -> Vec<u8> needs { std.sys.Fs } fails { SftpError } {
+    let input = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    input.push_bytes(bytes)
+    s.turn(mut input, mut out)?
+    out.view_of().to_vec()
+}
+
+test "packets that break the protocol" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let hello = version_of_client()
+        assert ends_with_it([0, 0, 0, 0]) && ends_with_it([255, 255, 255, 255])
+        // A request before the greeting, and two greetings.
+        assert ends_with_it([0, 0, 0, 5, FXP_READ, 0, 0, 0, 1])
+        let s = Server.new(".", "/")
+        // In pieces: nothing is said until it is whole.
+        let half = std.bytes.Bytes.new()
+        let said = std.bytes.Bytes.new()
+        half.push_bytes(hello[0..4])
+        s.turn(mut half, mut said)?
+        assert said.is_empty() && half.len() == 4
+        assert send(mut s, hello)?[4] == FXP_VERSION
+        let again = try { let _ = send(mut s, hello)?; false } catch { _ => true }
+        assert again
+        // One cut short, one unknown, and a handle that isn't: the connection goes on.
+        assert send(mut s, [0, 0, 0, 5, FXP_READ, 0, 0, 0, 7])?[4..13].to_vec() == [FXP_STATUS, 0, 0, 0, 7, 0, 0, 0, 5]
+        assert send(mut s, [0, 0, 0, 5, 77, 0, 0, 0, 8])?[4..13].to_vec() == [FXP_STATUS, 0, 0, 0, 8, 0, 0, 0, 8]
+        assert send(mut s, [0, 0, 0, 13, FXP_CLOSE, 0, 0, 0, 9, 0, 0, 0, 4, 1, 2, 3, 4])?[4..13].to_vec() == [FXP_STATUS, 0, 0, 0, 9, 0, 0, 0, 4]
+    }
+}
+
+/// Whether a new server ends the connection on `bytes`.
+priv fn ends_with_it(bytes: [u8]) -> bool needs { std.sys.Fs } {
+    let s = Server.new(".", "/")
+    try { let _ = send(mut s, bytes)?; false } catch { _ => true }
+}
+
+priv fn version_of_client() -> Vec<u8> { [0, 0, 0, 5, FXP_INIT, 0, 0, 0, 3] }

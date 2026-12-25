@@ -1,0 +1,10 @@
+/// `serve FOLDER`: an SFTP server for a folder, over the standard input and output. Try it with
+/// `sftp -D "serve FOLDER"`, or put it as the `Subsystem sftp` of an SSH server.
+Package {
+    name: "serve"
+    src: "."
+    entry: "serve.main"
+    deps: [
+        Dep { name: "sftp", source: .Git { url: "https://github.com/msalexms/blood-sftp", tag: "v0.11.0" }, caps: [.Env, .Fs], allow_ffi: true }
+    ]
+}

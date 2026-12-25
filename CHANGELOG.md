@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.11.0
+
+- `Server`: an SFTP server for a folder, over any connection. `examples/serve` is a whole program.
+
 ## 0.10.0
 
 - `Client.ask` asks for the attributes of a file without waiting, and `Question.answer` gives them when

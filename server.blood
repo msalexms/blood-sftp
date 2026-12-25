@@ -1,0 +1,490 @@
+/// An SFTP server for a folder of this computer. It has no connection of its own: `turn` takes the
+/// bytes that came from the client and leaves the ones to send, over a pipe, a channel of SSH or
+/// memory.
+namespace sftp
+
+pub const FX_PERMISSION_DENIED: u32 = 3
+pub const FX_BAD_MESSAGE: u32 = 5
+pub const FX_OP_UNSUPPORTED: u32 = 8
+
+/// Most bytes given for one read. The client asks again for the rest.
+priv const READ_MAX: u64 = 261120
+/// Names in each answer about a folder.
+priv const NAMES_MAX: u64 = 100
+/// Files and folders open at once.
+priv const OPEN_MAX: u64 = 1000
+priv const COPY_BYTES: u64 = 1048576
+
+/// Something the client has open: a file, or a folder half read.
+priv struct Held {
+    id: u32
+    /// The descriptor of the file; -1 for a folder.
+    raw: i32 = -1
+    reads: bool = false
+    writes: bool = false
+    appends: bool = false
+    /// The folder, as the client names it, and what is left to tell of it.
+    dir: str = ""
+    names: Vec<std.sys.DirEntry> = []
+    told: u64 = 0
+}
+
+pub struct Server {
+    priv root: str
+    priv home: str
+    priv windows: bool
+    /// Whether the files have POSIX permissions of their own.
+    priv modes: bool
+    priv held: Vec<Held> = []
+    priv next: u32 = 1
+    priv greeted: bool = false
+}
+
+/// Serves the folder `root` of this computer as `/`. Paths that don't start with `/` are inside
+/// `home`, a path of the client such as `/home/me`.
+pub fn Server.new(root: str, home: str) -> Server {
+    let windows = std.os.target() == .Windows
+    let base = root.clone()
+    while base.ends_with("/") || (windows && base.ends_with("\\")) { base = base[0..base.len() - 1].clone() }
+    Server { root: base, home: clean(home, "/"), windows, modes: !windows }
+}
+
+/// Answers every whole packet of `input`, taking it from there, at the end of `out`. It fails when
+/// what comes isn't SFTP: end the connection then.
+pub fn Server.turn(mut s: Server, mut input: std.bytes.Bytes, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { SftpError } {
+    while input.len() >= 4 {
+        let at: u64 = 0
+        let n = get_u32(input.view_of(), mut at)?.to_u64()
+        if n < 5 || n > MAX_PACKET { fail SftpError.Protocol { message: "bad packet length $n" } }
+        if input.len() < 4 + n { return }
+        let packet = input.view_range(4, 4 + n).to_vec()
+        input.consume(4 + n)
+        s.answer(packet, mut out)?
+    }
+}
+
+/// Closes what the client left open. Call it when the connection ends.
+pub fn Server.close(mut s: Server) needs { std.sys.Fs } {
+    while !s.held.is_empty() {
+        let h = try { s.held.pop()? } catch { _ => return }
+        let _ = try release(h)
+    }
+}
+
+/// `path` without `.`, `..` or repeated `/`, from `home` when it doesn't start with `/`.
+priv fn clean(path: str, home: str) -> str {
+    let parts = Vec.new<str>()
+    let whole = if path.starts_with("/") { path.clone() } else { "$home/$path" }
+    for part in whole.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." {
+            if !parts.is_empty() { parts.truncate(parts.len() - 1) }
+            continue
+        }
+        parts.push(part.clone())
+    }
+    "/${std.text.join(parts, "/")}"
+}
+
+/// A name that this system would take for something else can't be reached.
+priv fn Server.real(s: Server, path: str) -> str fails { std.sys.IoError } {
+    let whole = clean(path, s.home)
+    let out = s.root.clone()
+    if path.contains("\0") { fail std.sys.IoError { kind: .Invalid, path: "" } }
+    for part in whole.split("/") {
+        if part.is_empty() { continue }
+        if s.windows && !is_safe_local_name(part) { fail std.sys.IoError { kind: .Invalid, path: "" } }
+        out.push(if s.windows { "\\" } else { "/" })
+        out.push(part)
+    }
+    if out.is_empty() || (s.windows && out.ends_with(":")) { out.push(if s.windows { "\\" } else { "/" }) }
+    out
+}
+
+priv fn code_for(kind: std.sys.IoKind) -> u32 {
+    match kind {
+        .NotFound | .NotDir => FX_NO_SUCH_FILE,
+        .Denied => FX_PERMISSION_DENIED,
+        .Other { code } => if code == std.os.ENOSYS || code == std.os.ENOTSUP { FX_OP_UNSUPPORTED } else { FX_FAILURE },
+        _ => FX_FAILURE,
+    }
+}
+
+priv fn put_status(mut out: std.bytes.Bytes, id: u32, code: u32, message: str) {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(id)
+    b.push_u32_be(code)
+    put_string(mut b, std.bytes.of_str(message))
+    put_string(mut b, std.bytes.of_str("en"))
+    out.push_bytes(frame(FXP_STATUS, b.view_of()).view_of())
+}
+
+priv fn put_handle(mut out: std.bytes.Bytes, id: u32, handle: u32) {
+    let name = std.bytes.Bytes.new()
+    name.push_u32_be(handle)
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(id)
+    put_string(mut b, name.view_of())
+    out.push_bytes(frame(FXP_HANDLE, b.view_of()).view_of())
+}
+
+/// One name, with empty attributes: what `REALPATH` and `READLINK` answer.
+priv fn put_name(mut out: std.bytes.Bytes, id: u32, name: str) {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(id)
+    b.push_u32_be(1)
+    put_string(mut b, std.bytes.of_str(name))
+    put_string(mut b, std.bytes.of_str(name))
+    put_attrs(mut b, Attrs {})
+    out.push_bytes(frame(FXP_NAME, b.view_of()).view_of())
+}
+
+priv fn stat_attrs(st: std.sys.Stat) -> Attrs {
+    let kind: u32 = match st.kind { .File => 0x8000, .Dir => 0x4000, .Symlink => 0xA000, .Other => 0 }
+    let mode: u32 = st.mode.to_u32()
+    let bits: u32 = if mode != 0 { mode & 0o7777 } else if st.kind == .Dir { 0o755 } else { 0o644 }
+    // The protocol has 32 bits for the seconds.
+    let seconds = std.num.clamp(st.modified.ns / 1000000000, 0, 4294967295).to_u32()
+    Attrs {
+        size: .Some(st.len),
+        permissions: .Some((if kind != 0 { kind } else { mode & 0xF000 }) | bits),
+        accessed: .Some(seconds),
+        modified: .Some(seconds),
+    }
+}
+
+/// `-rw-r--r--    1 0        0             120 Jan 02 2026 name`
+priv fn long_name(name: str, a: Attrs) -> str {
+    let mode = a.permissions ?? 0
+    let out = if a.is_dir() { "d" } else if a.is_symlink() { "l" } else { "-" }
+    for i in 0..9u32 {
+        let letters = ["r", "w", "x"]
+        out.push(if (mode & (0o400u32 >> i)) != 0 { letters[(i % 3).to_u64()] } else { "-" })
+    }
+    let size = "${a.size ?? 0}"
+    while size.len() < 12 { size = " $size" }
+    let when = std.time.utc(std.time.Timestamp { ns: (a.modified ?? 0).to_i64() * 1000000000 })
+    "$out    1 0        0        $size ${std.time.format_civil(when, "%b %d %Y")} $name"
+}
+
+/// What the packet asks, done, and its answer in `out`.
+priv fn Server.answer(mut s: Server, packet: [u8], mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { SftpError } {
+    let at: u64 = 1
+    let id = get_u32(packet, mut at)?
+    let kind = packet[0]
+    if kind == FXP_INIT {
+        if s.greeted { fail SftpError.Protocol { message: "a second greeting" } }
+        s.greeted = true
+        let b = std.bytes.Bytes.new()
+        b.push_u32_be(3)
+        for name in ["posix-rename@openssh.com", "hardlink@openssh.com", "fsync@openssh.com", "copy-data"] {
+            put_string(mut b, std.bytes.of_str(name))
+            put_string(mut b, std.bytes.of_str("1"))
+        }
+        out.push_bytes(frame(FXP_VERSION, b.view_of()).view_of())
+        return
+    }
+    if !s.greeted { fail SftpError.Protocol { message: "a request before the greeting" } }
+    let mark = out.len()
+    try { s.work(kind, id, packet, mut at, mut out)? } catch {
+        SftpError.Status { code, message } => {
+            out.truncate(mark)
+            put_status(mut out, id, code, message)
+        },
+        SftpError.Protocol { message } => {
+            out.truncate(mark)
+            put_status(mut out, id, FX_BAD_MESSAGE, message)
+        },
+        SftpError.Transport { message } => {
+            out.truncate(mark)
+            put_status(mut out, id, FX_FAILURE, message)
+        },
+        std.sys.IoError { kind: why, .. } => {
+            out.truncate(mark)
+            put_status(mut out, id, code_for(why), why.message())
+        },
+    }
+}
+
+priv fn Server.work(mut s: Server, kind: u8, id: u32, p: [u8], mut at: u64, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { SftpError, std.sys.IoError } {
+    if kind == FXP_READ {
+        let n = s.find(p, mut at)?
+        let from = get_u64(p, mut at)?
+        let len = std.num.min(get_u32(p, mut at)?.to_u64(), READ_MAX)
+        if !s.held[n].reads { fail denied("it isn't open for reading") }
+        let data = std.bytes.Bytes.new()
+        let fd = s.lend(n)
+        defer keep(move fd)
+        if from <= std.sys.MAX_FILE_LEN - READ_MAX { let _ = std.sys.Fs.read_at(fd, from, len, mut data)? }
+        if data.is_empty() && len > 0 {
+            put_status(mut out, id, FX_EOF, "End of file")
+            return
+        }
+        let b = std.bytes.Bytes.with_capacity(data.len() + 8)
+        b.push_u32_be(id)
+        put_string(mut b, data.view_of())
+        out.push_bytes(frame(FXP_DATA, b.view_of()).view_of())
+        return
+    }
+    if kind == FXP_WRITE {
+        let n = s.find(p, mut at)?
+        let to = get_u64(p, mut at)?
+        let data = get_bytes(p, mut at)?
+        if !s.held[n].writes { fail denied("it isn't open for writing") }
+        let fd = s.lend(n)
+        defer keep(move fd)
+        if s.held[n].appends { to = std.sys.Fs.size(fd)? }
+        let _ = std.sys.Fs.write_at(fd, to, data)?
+    } else if kind == FXP_OPEN {
+        let path = s.real(get_string(p, mut at)?)?
+        let flags = get_u32(p, mut at)?
+        let handle = s.open(path, flags, get_attrs(p, mut at)?)?
+        put_handle(mut out, id, handle)
+        return
+    } else if kind == FXP_CLOSE {
+        let n = s.find_any(p, mut at)?
+        release(try { s.held.remove(n)? } catch { _ => return })?
+    } else if kind == FXP_OPENDIR {
+        let dir = clean(get_string(p, mut at)?, s.home)
+        if s.held.len() >= OPEN_MAX { fail failure("too many files open") }
+        let names = std.sys.Fs.list(s.real(dir)?)?
+        let handle = s.new_id()
+        s.held.push(Held { id: handle, dir, names })
+        put_handle(mut out, id, handle)
+        return
+    } else if kind == FXP_READDIR {
+        s.tell_names(s.find_dir(p, mut at)?, id, mut out)?
+        return
+    } else if kind == FXP_STAT || kind == FXP_LSTAT || kind == FXP_FSTAT {
+        let st: std.sys.Stat = if kind == FXP_FSTAT {
+            let fd = s.lend(s.find(p, mut at)?)
+            defer keep(move fd)
+            std.sys.Fs.stat_fd(fd)?
+        } else {
+            let path = s.real(get_string(p, mut at)?)?
+            if kind == FXP_LSTAT { std.sys.Fs.stat(path)? } else { follow(path)? }
+        }
+        let b = std.bytes.Bytes.new()
+        b.push_u32_be(id)
+        put_attrs(mut b, stat_attrs(st))
+        out.push_bytes(frame(FXP_ATTRS, b.view_of()).view_of())
+        return
+    } else if kind == FXP_SETSTAT {
+        let path = s.real(get_string(p, mut at)?)?
+        s.change(path, get_attrs(p, mut at)?)?
+    } else if kind == FXP_FSETSTAT {
+        let n = s.find(p, mut at)?
+        let a = get_attrs(p, mut at)?
+        if a.size.is_some() && !s.held[n].writes { fail denied("it isn't open for writing") }
+        let fd = s.lend(n)
+        defer keep(move fd)
+        change_open(fd, a, s.modes)?
+    } else if kind == FXP_REMOVE || kind == FXP_RMDIR {
+        let path = s.real(get_string(p, mut at)?)?
+        let dir = std.sys.Fs.stat(path)?.kind == .Dir
+        if dir != (kind == FXP_RMDIR) { fail failure(if dir { "Is a directory" } else { "Not a directory" }) }
+        std.sys.Fs.remove(path)?
+    } else if kind == FXP_MKDIR {
+        let path = s.real(get_string(p, mut at)?)?
+        std.sys.Fs.create_dir_mode(path, (get_attrs(p, mut at)?.permissions ?? 0o777) & 0o7777)?
+    } else if kind == FXP_REALPATH {
+        put_name(mut out, id, clean(get_string(p, mut at)?, s.home))
+        return
+    } else if kind == FXP_RENAME {
+        let from = s.real(get_string(p, mut at)?)?
+        let to = s.real(get_string(p, mut at)?)?
+        // Where capitals don't matter, a name can change only in them.
+        if std.sys.Fs.exists(to)? && (from == to || std.text.ascii_lower_str(from) != std.text.ascii_lower_str(to) || !same_file(from, to)?) {
+            fail failure("File exists")
+        }
+        std.sys.Fs.rename(from, to)?
+    } else if kind == FXP_READLINK {
+        put_name(mut out, id, std.sys.Fs.read_link(s.real(get_string(p, mut at)?)?)?)
+        return
+    } else if kind == FXP_SYMLINK {
+        // In the order of OpenSSH, the opposite of the draft's, as clients expect from a server
+        // that announces its extensions.
+        let target = get_string(p, mut at)?
+        std.sys.Fs.symlink(target, s.real(get_string(p, mut at)?)?)?
+    } else if kind == FXP_EXTENDED {
+        s.extended(get_string(p, mut at)?, p, mut at)?
+    } else {
+        fail SftpError.Status { code: FX_OP_UNSUPPORTED, message: "Operation unsupported" }
+    }
+    put_status(mut out, id, FX_OK, "Success")
+}
+
+priv fn denied(message: str) -> SftpError { SftpError.Status { code: FX_PERMISSION_DENIED, message: message.clone() } }
+priv fn failure(message: str) -> SftpError { SftpError.Status { code: FX_FAILURE, message: message.clone() } }
+
+priv fn follow(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? }
+
+priv fn same_file(a: str, b: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let one = std.sys.Fs.stat(a)?.file_id()
+    one.is_some() && one == std.sys.Fs.stat(b)?.file_id()
+}
+
+priv fn Server.new_id(mut s: Server) -> u32 {
+    loop {
+        let id = s.next
+        s.next = if id == 4294967295 { 1 } else { id + 1 }
+        if !s.held.any({ (h: Held) -> bool => h.id == id }) { return id }
+    }
+}
+
+/// Which open file the handle at `at` is.
+priv fn Server.find(s: Server, p: [u8], mut at: u64) -> u64 fails { SftpError } {
+    let n = s.find_any(p, mut at)?
+    if s.held[n].raw < 0 { fail failure("Invalid handle") }
+    n
+}
+
+priv fn Server.find_dir(s: Server, p: [u8], mut at: u64) -> u64 fails { SftpError } {
+    let n = s.find_any(p, mut at)?
+    if s.held[n].raw >= 0 { fail failure("Invalid handle") }
+    n
+}
+
+priv fn Server.find_any(s: Server, p: [u8], mut at: u64) -> u64 fails { SftpError } {
+    let handle = get_bytes(p, mut at)?
+    if handle.len() == 4 {
+        let from: u64 = 0
+        let id = get_u32(handle, mut from)?
+        for i in 0..s.held.len() { if s.held[i].id == id { return i } }
+    }
+    fail failure("Invalid handle")
+}
+
+priv fn release(h: Held) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if h.raw >= 0 { std.sys.Fs.close(std.os.from_raw(h.raw))? }
+}
+
+/// The open file `n`, only for one use: give it back with `keep`.
+priv fn Server.lend(s: Server, n: u64) -> std.os.Fd { std.os.from_raw(s.held[n].raw) }
+priv fn keep(move fd: std.os.Fd) { let _ = std.os.into_raw(move fd) }
+
+priv fn Server.open(mut s: Server, path: str, flags: u32, a: Attrs) -> u32 needs { std.sys.Fs } fails { SftpError, std.sys.IoError } {
+    let reads = (flags & FXF_READ) != 0
+    let writes = (flags & (FXF_WRITE | FXF_APPEND)) != 0
+    let creates = (flags & FXF_CREAT) != 0
+    let cuts = (flags & FXF_TRUNC) != 0
+    if !reads && !writes { fail SftpError.Protocol { message: "neither reading nor writing" } }
+    if s.held.len() >= OPEN_MAX { fail failure("too many files open") }
+    let there = std.sys.Fs.exists(path)?
+    if there && (flags & FXF_EXCL) != 0 { fail failure("File exists") }
+    if there && follow(path)?.kind == .Dir { fail failure("Is a directory") }
+    let how: std.sys.OpenHow = if !writes { if creates { .ReadCreate } else { .Read } } else if creates && (flags & FXF_EXCL) != 0 {
+        .ReadWriteCreateNew
+    } else if !there && creates { .ReadWriteCreate } else if reads { .ReadWrite } else { .WriteOnly }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), how, (a.permissions ?? 0o666) & 0o777)?
+    if cuts && there && writes {
+        try { std.sys.Fs.truncate(fd, 0)? } catch { e => {
+            std.sys.close_quiet(move fd)
+            fail e
+        } }
+    }
+    let id = s.new_id()
+    s.held.push(Held { id, raw: std.os.into_raw(move fd), reads, writes, appends: (flags & FXF_APPEND) != 0 })
+    id
+}
+
+/// Some more names of folder `n`.
+priv fn Server.tell_names(mut s: Server, n: u64, id: u32, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { SftpError, std.sys.IoError } {
+    let count: u32 = 0
+    let list = std.bytes.Bytes.new()
+    let base = s.held[n].dir.clone()
+    while count.to_u64() < NAMES_MAX && s.held[n].told < s.held[n].names.len() {
+        let name = s.held[n].names[s.held[n].told].name.clone()
+        let kind = s.held[n].names[s.held[n].told].kind
+        s.held[n].told += 1
+        // One that is gone by now isn't told; one that can't be looked at is, with its type.
+        let a = try { stat_attrs(std.sys.Fs.stat(s.real(join(base, name))?)?) } catch {
+            std.sys.IoError { kind: .NotFound, .. } => continue,
+            _ => Attrs { permissions: .Some(match kind { .Dir => 0x4000, .Symlink => 0xA000, .File => 0x8000, .Other => 0 }) },
+        }
+        put_string(mut list, std.bytes.of_str(name))
+        put_string(mut list, std.bytes.of_str(long_name(name, a)))
+        put_attrs(mut list, a)
+        count += 1
+    }
+    if count == 0 {
+        put_status(mut out, id, FX_EOF, "End of file")
+        return
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(id)
+    b.push_u32_be(count)
+    b.push_bytes(list.view_of())
+    out.push_bytes(frame(FXP_NAME, b.view_of()).view_of())
+}
+
+priv fn Server.change(s: Server, path: str, a: Attrs) needs { std.sys.Fs } fails { SftpError, std.sys.IoError } {
+    let st = follow(path)?
+    if a.owner.is_some() { fail SftpError.Status { code: FX_OP_UNSUPPORTED, message: "The owner can't be changed" } }
+    if a.permissions is .Some(mode) { if s.modes || !keeps_mode(st, mode) {
+        if !s.modes { fail no_modes() }
+        let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+        defer std.sys.close_quiet(move fd)
+        std.sys.set_file_mode(fd, mode & 0o7777)?
+    } }
+    if a.size is .Some(size) {
+        let fd = std.sys.Fs.open(path, .WriteOnly)?
+        defer std.sys.close_quiet(move fd)
+        std.sys.Fs.truncate(fd, size)?
+    }
+    if a.modified is .Some(modified) { std.sys.Fs.set_times(path, time_of(a.accessed ?? modified), time_of(modified))? }
+}
+
+/// Whether `st` already has these permissions, as far as this system tells.
+priv fn keeps_mode(st: std.sys.Stat, mode: u32) -> bool { ((stat_attrs(st).permissions ?? 0) & 0o777) == (mode & 0o777) }
+priv fn no_modes() -> SftpError { SftpError.Status { code: FX_OP_UNSUPPORTED, message: "The permissions can't be changed from here" } }
+priv fn time_of(seconds: u32) -> std.sys.FileTime { .At { value: std.time.Timestamp { ns: seconds.to_i64() * 1000000000 } } }
+
+priv fn change_open(fd: std.os.Fd, a: Attrs, modes: bool) needs { std.sys.Fs } fails { SftpError, std.sys.IoError } {
+    if a.owner.is_some() { fail SftpError.Status { code: FX_OP_UNSUPPORTED, message: "The owner can't be changed" } }
+    if a.size is .Some(size) { std.sys.Fs.truncate(fd, size)? }
+    if a.permissions is .Some(mode) {
+        if modes { std.sys.set_file_mode(fd, mode & 0o7777)? } else if !keeps_mode(std.sys.Fs.stat_fd(fd)?, mode) { fail no_modes() }
+    }
+    if a.modified is .Some(modified) { std.sys.Fs.set_times_fd(fd, time_of(a.accessed ?? modified), time_of(modified))? }
+}
+
+priv fn Server.extended(mut s: Server, name: str, p: [u8], mut at: u64) needs { std.sys.Fs } fails { SftpError, std.sys.IoError } {
+    if name == "posix-rename@openssh.com" {
+        let from = s.real(get_string(p, mut at)?)?
+        std.sys.Fs.rename(from, s.real(get_string(p, mut at)?)?)?
+    } else if name == "hardlink@openssh.com" {
+        let from = s.real(get_string(p, mut at)?)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(from), std.path.OsPath.from_str(s.real(get_string(p, mut at)?)?))?
+    } else if name == "fsync@openssh.com" {
+        let fd = s.lend(s.find(p, mut at)?)
+        defer keep(move fd)
+        std.sys.Fs.sync(fd, .Stable)?
+    } else if name == "copy-data" {
+        let from = s.find(p, mut at)?
+        let read = get_u64(p, mut at)?
+        let len = get_u64(p, mut at)?
+        let to = s.find(p, mut at)?
+        let write = get_u64(p, mut at)?
+        if from == to { fail failure("a file can't be copied to itself") }
+        if !s.held[from].reads || !s.held[to].writes { fail denied("it isn't open for that") }
+        let left = if len == 0 { std.sys.MAX_FILE_LEN } else { len }
+        let some = std.bytes.Bytes.new()
+        let source = s.lend(from)
+        defer keep(move source)
+        let target = s.lend(to)
+        defer keep(move target)
+        while left > 0 {
+            some.clear()
+            let n = std.sys.Fs.read_at(source, read, std.num.min(left, COPY_BYTES), mut some)?
+            if n == 0 { break }
+            let place = if s.held[to].appends { std.sys.Fs.size(target)? } else { write }
+            let _ = std.sys.Fs.write_at(target, place, some.view_of())?
+            read += n
+            write += n
+            left -= n
+        }
+    } else {
+        fail SftpError.Status { code: FX_OP_UNSUPPORTED, message: "Operation unsupported" }
+    }
+}

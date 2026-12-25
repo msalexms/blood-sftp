@@ -14,7 +14,8 @@ priv fn server_path(windows: str) -> str {
     "/$drive${unix[2..unix.len()]}"
 }
 
-priv fn exercise(root: str) needs { Stream } fails { SftpError } {
+/// `openssh` is whether the server tells what only OpenSSH does.
+priv fn exercise(root: str, openssh: bool) needs { Stream } fails { SftpError } {
     let c = Client.begin()?
     while !Stream.ready()? {}
     c.finish_connect()?
@@ -122,8 +123,8 @@ priv fn exercise(root: str) needs { Stream } fails { SftpError } {
     assert std.text.from_utf8_lossy(c.read_file(odd, 100)?) == "hello!"
     c.set_attrs(odd, Attrs { accessed: .Some(1000000000), modified: .Some(1100000000) })?
     let stamped = c.stat(odd)?
-    assert (stamped.accessed ?? 0) == 1000000000 && (stamped.modified ?? 0) == 1100000000
-    assert stamped.owner.is_some()
+    assert (stamped.modified ?? 0) == 1100000000
+    if openssh { assert (stamped.accessed ?? 0) == 1000000000 && stamped.owner.is_some() }
 
     // What OpenSSH adds.
     assert c.supports("posix-rename@openssh.com", "1")
@@ -133,11 +134,14 @@ priv fn exercise(root: str) needs { Stream } fails { SftpError } {
     assert (c.stat(copy)?.size ?? 0) == 6
     c.hard_link(copy, odd)?
     assert (c.stat(odd)?.size ?? 0) == 6
-    let space = c.space(dir)?
-    assert space.total > 0 && space.free <= space.total
-    c.make_link("copy.bin", join(dir, "link"))?
+    if openssh {
+        let space = c.space(dir)?
+        assert space.total > 0 && space.free <= space.total
+    }
+    // Windows only lets some users make links.
+    try { c.make_link("copy.bin", join(dir, "link"))? } catch { e => if openssh || std.os.linux() { fail e } }
     // Git's server may copy the file instead of linking to it.
-    if c.lstat(join(dir, "link"))?.is_symlink() {
+    if try { c.lstat(join(dir, "link"))?.is_symlink() } catch { SftpError.Status { .. } => false, _ => ? } {
         assert c.read_link(join(dir, "link"))? == "copy.bin"
     }
 
@@ -209,7 +213,7 @@ test "talks to a real sftp-server" {
             std.sys.Fs.make_dir_all(dir)?
             let root = server_path(dir)
             let server = Process.spawn(SERVER, [])?
-            provide { Stream.Process(server) } { exercise(root)? }
+            provide { Stream.Process(server) } { exercise(root, true)? }
             server.close()
         }
     }
