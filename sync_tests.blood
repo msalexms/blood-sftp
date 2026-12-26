@@ -257,6 +257,8 @@ test "a file against a folder is a problem, and then nothing is deleted" {
             let text = synced(mut c, SyncOptions { delete: true, ..up(s) }, 0)
             assert text == "error x: $why\nerror y: $why\nupload z (1 bytes, new)\n$end upload 1 file(s), 1 bytes; delete 1; 0 already the same; 2 problem(s)\nresult 2 1 1 0 0 0"
             assert all_of(s.app())? == "extra=2 x=2 y/ y/b=2 z=1"
+            // The one that went up may be of the next second: this one is written after it.
+            put(s.here, "z", "1")?
             let back = synced(mut c, SyncOptions { delete: true, ..down(s) }, 0)
             assert back == "error x: $why\nerror y: $why\ndownload extra (1 bytes, new)\nDone: download 1 file(s), 1 bytes; delete 0; 1 already the same; 2 problem(s)\nresult 2 1 1 0 1 0"
             assert all_of(s.here)? == "extra=2 x/ x/in/ x/in/a=1 y=1 z=1"
