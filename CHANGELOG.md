@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.13.2
+
+- Fixed: `remove_tree("link/")` deleted what was inside of the folder that the link points to. Only the link goes now.
+- Fixed: a server that gives sizes that add up to more than 64 bits ended the program.
+
 ## 0.13.0
 
 - `Server.computer` serves all the files of this computer. On Windows a path starts with its drive, as in
