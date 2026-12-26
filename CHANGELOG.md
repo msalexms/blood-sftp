@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.13.3
+
+For Blood 0.0.23. It does the same as 0.13.2, which is the one for Blood 0.0.19.
+
+## 0.13.2
+
+- Fixed: `remove_tree("link/")` deleted what was inside of the folder that the link points to. Only the link goes now.
+- Fixed: a server that gives sizes that add up to more than 64 bits ended the program.
+
 ## 0.13.1
 
 For Blood 0.0.23. It does the same as 0.13.0, which is the one for Blood 0.0.19.

@@ -11,7 +11,7 @@ connection: with [blood-ssh](https://github.com/msalexms/blood-ssh) everything d
 Blood, with no other program, and it can also use the OpenSSH that comes with the system, with your
 `ssh-agent` and `~/.ssh/config`. No dependencies.
 
-Requires Blood 0.0.23. With Blood 0.0.19, use [`v0.13.0`](https://github.com/msalexms/blood-sftp/tree/v0.13.0). Blood is pre-alpha, so expect this library to change with it.
+Requires Blood 0.0.23. With Blood 0.0.19, use [`v0.13.2`](https://github.com/msalexms/blood-sftp/tree/v0.13.2). Blood is pre-alpha, so expect this library to change with it.
 
 ## Features
 
@@ -29,7 +29,7 @@ In your `package.blood`:
 
 ```blood
 deps: [
-    Dep { name: "sftp", source: .Git { url: "https://github.com/msalexms/blood-sftp", tag: "v0.13.1" }, caps: [.Env, .Fs], allow_ffi: true }
+    Dep { name: "sftp", source: .Git { url: "https://github.com/msalexms/blood-sftp", tag: "v0.13.3" }, caps: [.Env, .Fs], allow_ffi: true }
 ]
 ```
 

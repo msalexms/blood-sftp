@@ -294,3 +294,29 @@ test "the answer of an extension" {
         assert try { c.extended("a@b", [])?; false } catch { SftpError.Status { code, .. } => code == 8, _ => false }
     }
 }
+
+priv fn huge(id: u32) -> Vec<u8> {
+    let b = number(2)
+    for name in ["a", "b"] {
+        put_string(mut b, std.bytes.of_str(name)); put_string(mut b, std.bytes.of_str(name))
+        b.push_u32_be(1); b.push_u64_be(18446744073709551615)
+    }
+    packet(FXP_NAME, id, b)
+}
+
+test "sizes that add up to more than fits" {
+    provide { Stream.Script([version(3), text(FXP_HANDLE, 1, "h"), huge(2), status(3, 1), status(4, 0)]) } {
+        let c = Client.connect()?
+        assert c.tree_size("/x")? == 18446744073709551615
+    }
+}
+
+test "removing a link with a slash at its end leaves what it points to" {
+    let link = number(4)
+    link.push_u32_be(0xA1FF)
+    provide { Stream.Script([version(3), packet(FXP_ATTRS, 1, link), status(2, 0)]) } {
+        let c = Client.connect()?
+        c.remove_tree("/home/link/")?
+        assert Wire.last()[4] == FXP_REMOVE && strings(9, 1)?[0] == "/home/link"
+    }
+}

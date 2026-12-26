@@ -203,7 +203,7 @@ pub fn Batch.step(mut b: Batch, mut c: Client) -> bool needs { Stream, std.sys.F
                 let t = moving
                 t.abort(mut c)
                 b.moved += t.moved
-                b.total += t.moved
+                b.total = b.total.saturating_add(t.moved)
             }
             b.total = b.total.saturating_sub(counted)
             b.problem(from, message)
@@ -360,7 +360,7 @@ priv fn Batch.choose(mut b: Batch, move w: Work) fails { SftpError } {
             fail refused("not a file or a folder")
         }
         w.counted = w.attrs.size ?? 0
-        b.total += w.counted
+        b.total = b.total.saturating_add(w.counted)
     }
     if w.op == .Download {
         b.again(move w, .Act)
@@ -490,7 +490,7 @@ priv fn Batch.leave(mut b: Batch, mut c: Client, move w: Work) needs { Stream } 
 /// A transfer ended well: its bytes are the ones that moved, whatever was expected.
 priv fn Batch.settle(mut b: Batch, move t: Transfer) {
     b.moved += t.moved
-    b.total = b.total.saturating_sub(t.work.counted) + t.moved
+    b.total = b.total.saturating_sub(t.work.counted).saturating_add(t.moved)
     if t.work.op == .Copy {
         t.work.counted = 0
         b.again(t.work.clone(), .Leave)

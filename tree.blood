@@ -3,6 +3,10 @@ namespace sftp
 
 /// Deletes a folder with everything inside it. When `path` is a link, only the link goes.
 pub fn Client.remove_tree(mut c: Client, path: str) needs { Stream } fails { SftpError } {
+    // With a `/` at its end the server would follow the link.
+    let end: u64 = path.len()
+    while end > 1 && path.byte(end - 1) == '/' { end -= 1 }
+    let path: str = path[0..end].clone()
     if c.lstat(path)?.is_symlink() {
         c.remove_file(path)?
         return
@@ -39,7 +43,8 @@ pub fn Client.tree_size(mut c: Client, path: str) -> u64 needs { Stream } fails 
             if e.attrs.is_dir() {
                 folders.push(e.path.clone())
             } else {
-                total += e.attrs.size ?? 0
+                // The sizes are what the server says: they may add up to more than fits.
+                total = total.saturating_add(e.attrs.size ?? 0)
             }
         }
         next += 1
