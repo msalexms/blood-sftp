@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.14.0
+
+For Blood 0.0.23. With Blood 0.0.19, use 0.13.2.
+
+- `Client.download_range`: a stretch of a file, without waiting.
+- `Client.upload_at`: writes over a part of a file that exists, and leaves the rest as it was.
+- `Download.is_done`: whether there is nothing left to ask for.
+
 ## 0.13.3
 
 For Blood 0.0.23. It does the same as 0.13.2, which is the one for Blood 0.0.19.
