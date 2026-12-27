@@ -606,6 +606,8 @@ pub struct Download {
     priv next: u64
     priv given: u64
     priv ended: bool
+    /// Where to stop asking, when it is not the end of the file.
+    priv stop: Option<u64> = .None
 }
 
 /// Opens the remote file `path` for reading.
@@ -623,11 +625,24 @@ pub fn Client.download_from(mut c: Client, path: str, offset: u64) -> Download n
     d
 }
 
+/// Like `download_from`, but only `len` bytes, or fewer when the file ends before.
+pub fn Client.download_range(mut c: Client, path: str, offset: u64, len: u64) -> Download needs { Stream } fails { SftpError } {
+    let d = c.download_from(path, offset)?
+    d.stop = .Some(offset + len)
+    d
+}
+
+/// Whether there is something left to ask for.
+priv fn Download.asks(d: Download) -> bool {
+    if d.ended { return false }
+    if d.stop is .Some(stop) { d.next < stop } else { true }
+}
+
 /// Bytes handed out so far.
 pub fn Download.received(d: Download) -> u64 { d.given }
 
 /// Whether the whole file was handed out. Then call `finish`.
-pub fn Download.is_done(d: Download) -> bool { d.ended && d.pieces.is_empty() }
+pub fn Download.is_done(d: Download) -> bool { !d.asks() && d.pieces.is_empty() }
 
 priv fn Client.ask_piece(mut c: Client, handle: [u8], at: u64, len: u64) -> Piece needs { Stream } fails { SftpError } {
     let ask = std.bytes.Bytes.new()
@@ -640,9 +655,10 @@ priv fn Client.ask_piece(mut c: Client, handle: [u8], at: u64, len: u64) -> Piec
 /// The bytes that have arrived since the last call, without waiting; often none.
 pub fn Download.poll(mut d: Download, mut c: Client) -> std.bytes.Bytes needs { Stream } fails { SftpError } {
     let out = std.bytes.Bytes.new()
-    while !d.ended && d.pieces.len() < DOWN_WINDOW {
-        d.pieces.push(c.ask_piece(d.handle, d.next, CHUNK)?)
-        d.next += CHUNK
+    while d.asks() && d.pieces.len() < DOWN_WINDOW {
+        let len = if d.stop is .Some(stop) { std.num.min(CHUNK, stop - d.next) } else { CHUNK }
+        d.pieces.push(c.ask_piece(d.handle, d.next, len)?)
+        d.next += len
     }
     // Only the first piece is looked at: later ones wait in the client until their turn.
     while !d.pieces.is_empty() {
@@ -736,6 +752,13 @@ pub fn Client.upload_with(mut c: Client, path: str, flags: u32, attrs: Attrs) ->
     open.push_u32_be(FXF_WRITE | flags)
     put_attrs(mut open, attrs)
     Upload { handle: c.open_handle(FXP_OPEN, open.view_of())?, waiting: [], sizes: [], next: 0, stored: 0 }
+}
+
+/// Writes over the file `path`, which has to exist, from the byte `offset` on. What is after stays.
+pub fn Client.upload_at(mut c: Client, path: str, offset: u64) -> Upload needs { Stream } fails { SftpError } {
+    let u = c.upload_with(path, 0, Attrs {})?
+    u.next = offset
+    u
 }
 
 /// Bytes the server has confirmed.

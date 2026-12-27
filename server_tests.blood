@@ -81,6 +81,21 @@ priv fn exercise(root: str, openssh: bool) needs { Stream } fails { SftpError } 
     while !rest.is_done() { tail.push_bytes(rest.poll(mut c)?.view_of()) }
     rest.finish(mut c)?
     assert std.bytes.eq(tail.view_of(), data.view_range(99990, 100000))
+    // Only a stretch, and writing over another one.
+    let some = c.download_range(copy, 40000, 50000)?
+    let middle = std.bytes.Bytes.new()
+    while !some.is_done() { middle.push_bytes(some.poll(mut c)?.view_of()) }
+    some.finish(mut c)?
+    assert std.bytes.eq(middle.view_of(), data.view_range(40000, 90000))
+    let past = c.download_range(copy, 99990, 50)?
+    let end = std.bytes.Bytes.new()
+    while !past.is_done() { end.push_bytes(past.poll(mut c)?.view_of()) }
+    past.finish(mut c)?
+    assert std.bytes.eq(end.view_of(), data.view_range(99990, 100000))
+    let over = c.upload_at(copy, 70000)?
+    over.send(mut c, data.view_range(70000, 70100))?
+    over.finish(mut c)?
+    assert std.bytes.eq(c.read_file(copy, 200000)?, data.view_of())
     // Asked without waiting, with other requests before the answer.
     let size = c.ask(copy)?
     let gone = c.ask(join(dir, "nope"))?
