@@ -2,7 +2,7 @@
 
 # blood-sftp
 
-[![CI](https://github.com/msalexms/blood-sftp/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/msalexms/blood-sftp/actions/workflows/test.yml) [![Release](https://img.shields.io/github/v/release/msalexms/blood-sftp?color=d3202f)](https://github.com/msalexms/blood-sftp/releases) ![Blood 0.0.23](https://img.shields.io/badge/Blood-0.0.23-d3202f) ![Platforms: Linux, Windows](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-grey) [![Licence: MIT](https://img.shields.io/badge/licence-MIT-grey)](LICENSE)
+[![CI](https://github.com/msalexms/blood-sftp/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/msalexms/blood-sftp/actions/workflows/test.yml) [![Release](https://img.shields.io/github/v/release/msalexms/blood-sftp?color=d3202f)](https://github.com/msalexms/blood-sftp/releases) ![Blood 0.0.26](https://img.shields.io/badge/Blood-0.0.26-d3202f) ![Platforms: Linux, Windows](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-grey) [![Licence: MIT](https://img.shields.io/badge/licence-MIT-grey)](LICENSE)
 
 **An SFTP (protocol version 3) client and server for Blood.**
 
@@ -11,7 +11,7 @@ connection: with [blood-ssh](https://github.com/msalexms/blood-ssh) everything d
 Blood, with no other program, and it can also use the OpenSSH that comes with the system, with your
 `ssh-agent` and `~/.ssh/config`. No dependencies.
 
-Requires Blood 0.0.23. With Blood 0.0.19, use [`v0.13.2`](https://github.com/msalexms/blood-sftp/tree/v0.13.2). Blood is pre-alpha, so expect this library to change with it.
+Requires Blood 0.0.26. With Blood 0.0.23, use [`v0.14.0`](https://github.com/msalexms/blood-sftp/tree/v0.14.0); with Blood 0.0.19, [`v0.13.2`](https://github.com/msalexms/blood-sftp/tree/v0.13.2). Blood is pre-alpha, so expect this library to change with it.
 
 ## Features
 
@@ -29,7 +29,7 @@ In your `package.blood`:
 
 ```blood
 deps: [
-    Dep { name: "sftp", source: .Git { url: "https://github.com/msalexms/blood-sftp", tag: "v0.14.0" }, caps: [.Env, .Fs], allow_ffi: true }
+    Dep { name: "sftp", source: .Git { url: "https://github.com/msalexms/blood-sftp", tag: "v0.14.1" }, caps: [.Env, .Fs], allow_ffi: true }
 ]
 ```
 

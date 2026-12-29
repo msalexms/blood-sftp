@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.14.1
+
+For Blood 0.0.26. It does the same as 0.14.0, which is the one for Blood 0.0.23.
+
 ## 0.14.0
 
 For Blood 0.0.23. With Blood 0.0.19, use 0.13.2.
