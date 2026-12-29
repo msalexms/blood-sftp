@@ -34,6 +34,7 @@ deps: [
 ```
 
 Then run `blood pkg lock`. `.Fs` is only for `Batch`, `sync` and `Server`, which read and write local files.
+Without it a program that doesn't use them still builds, but `blood check` refuses the library.
 The dependency needs `allow_ffi: true` for the system functions listed in its `package.blood`.
 
 ## Quick start
@@ -158,7 +159,8 @@ fn list_home() needs { sftp.WinPipeSys, std.sys.Env, std.sys.Stdio } fails { sft
 }
 ```
 
-For this one, your own package also has to declare that it uses FFI, or `provide` is refused:
+Here a function that isn't `main` provides `Stream.Process`, which calls the system, so your own package
+also has to declare that it uses FFI:
 
 ```blood
 ffi: Ffi {}
