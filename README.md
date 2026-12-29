@@ -3,6 +3,7 @@
 # blood-sftp
 
 [![CI](https://github.com/msalexms/blood-sftp/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/msalexms/blood-sftp/actions/workflows/test.yml) [![Release](https://img.shields.io/github/v/release/msalexms/blood-sftp?color=d3202f)](https://github.com/msalexms/blood-sftp/releases) ![Blood 0.0.23](https://img.shields.io/badge/Blood-0.0.23-d3202f) ![Platforms: Linux, Windows](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-grey) [![Licence: MIT](https://img.shields.io/badge/licence-MIT-grey)](LICENSE)
+[![BloodPkg](https://bloodpkg.org/badge/msalexms/blood-sftp.svg)](https://bloodpkg.org/pkg/msalexms/blood-sftp/)
 
 **An SFTP (protocol version 3) client and server for Blood.**
 
